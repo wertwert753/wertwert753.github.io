@@ -1,12 +1,12 @@
 # -*- mode: python ; coding: utf-8 -*-
-datas = [('C:/Users/Benny Benigno/tastytrader/stocktrader.py', '.'), ('C:/Users/Benny Benigno/tastytrader/stocktrader.html', '.')]
+datas = [('stocktrader.py', '.'), ('stocktrader.html', '.')]
 binaries = []
-hiddenimports = ['fastapi', 'uvicorn', 'pydantic', 'pandas', 'plotly.graph_objects', 'yfinance', 'zoneinfo.ZoneInfo', 'market_data', 'strategy', 'sentiment_store', 'observed_universe', 'trading_service', 'tastytrade_client_orders', 'article_sentiment', 'sentiment_scheduler', 'transformers', 'torch']
+hiddenimports = ['fastapi', 'uvicorn', 'pydantic', 'pandas', 'plotly.graph_objects', 'websockets.asyncio.client', 'dotenv', 'zoneinfo.ZoneInfo', 'market_data', 'strategy', 'sentiment_store', 'observed_universe', 'trading_service', 'tastytrade_client_orders', 'article_sentiment', 'sentiment_scheduler', 'transformers', 'torch']
 
 
 a = Analysis(
-    ['C:/Users/Benny Benigno/tastytrader/stocktrader.py'],
-    pathex=['C:/Users/Benny Benigno/tastytrader'],
+    ['stocktrader.py'],
+    pathex=[],
     binaries=binaries,
     datas=datas,
     hiddenimports=hiddenimports,

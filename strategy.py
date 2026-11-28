@@ -48,6 +48,12 @@ def crossover_signals(candles: pd.DataFrame | pd.Series, amplitude: int = 2,
     high_ma = high.rolling(amplitude, min_periods=amplitude).mean()
     low_ma = low.rolling(amplitude, min_periods=amplitude).mean()
 
+    # NumPy indexing keeps a full watchlist of five-second bars within the refresh cycle.
+    highs, lows, closes = (series.to_numpy(dtype=float, na_value=np.nan) for series in (high, low, close))
+    high_price, low_price, high_ma, low_ma, deviation = (
+        series.to_numpy(dtype=float, na_value=np.nan)
+        for series in (high_price, low_price, high_ma, low_ma, deviation)
+    )
     n = len(df)
     trend_values = np.zeros(n, dtype=np.int8)  # 0 = uptrend, 1 = downtrend
     ht = np.full(n, np.nan)
@@ -59,54 +65,54 @@ def crossover_signals(candles: pd.DataFrame | pd.Series, amplitude: int = 2,
     down_values = np.full(n, np.nan)
 
     trend, next_trend = 0, 0
-    first_low = low.iloc[0]
-    first_high = high.iloc[0]
-    max_low = float(first_low) if pd.notna(first_low) else 0.0
-    min_high = float(first_high) if pd.notna(first_high) else 0.0
+    first_low = lows[0]
+    first_high = highs[0]
+    max_low = float(first_low) if not math.isnan(first_low) else 0.0
+    min_high = float(first_high) if not math.isnan(first_high) else 0.0
     up = down = np.nan
 
     for i in range(n):
         if i > 0:
             if next_trend == 1:
-                if pd.notna(low_price.iloc[i]):
-                    max_low = max(float(low_price.iloc[i]), max_low)
-                if (pd.notna(high_ma.iloc[i]) and pd.notna(close.iloc[i]) and pd.notna(low.iloc[i-1])
-                    and high_ma.iloc[i] < max_low and close.iloc[i] < low.iloc[i-1]):
+                if not math.isnan(low_price[i]):
+                    max_low = max(float(low_price[i]), max_low)
+                if (not math.isnan(high_ma[i]) and not math.isnan(closes[i]) and not math.isnan(lows[i-1])
+                    and high_ma[i] < max_low and closes[i] < lows[i-1]):
                     trend, next_trend = 1, 0
-                    if pd.notna(high_price.iloc[i]): min_high = float(high_price.iloc[i])
+                    if not math.isnan(high_price[i]): min_high = float(high_price[i])
             else:
-                if pd.notna(high_price.iloc[i]):
-                    min_high = min(float(high_price.iloc[i]), min_high)
-                if (pd.notna(low_ma.iloc[i]) and pd.notna(close.iloc[i]) and pd.notna(high.iloc[i-1])
-                    and low_ma.iloc[i] > min_high and close.iloc[i] > high.iloc[i-1]):
+                if not math.isnan(high_price[i]):
+                    min_high = min(float(high_price[i]), min_high)
+                if (not math.isnan(low_ma[i]) and not math.isnan(closes[i]) and not math.isnan(highs[i-1])
+                    and low_ma[i] > min_high and closes[i] > highs[i-1]):
                     trend, next_trend = 0, 1
-                    if pd.notna(low_price.iloc[i]): max_low = float(low_price.iloc[i])
+                    if not math.isnan(low_price[i]): max_low = float(low_price[i])
 
         previous_trend = int(trend_values[i-1]) if i > 0 else trend
         if trend == 0:
             if i > 0 and previous_trend != 0:
-                up = down if pd.isna(down) else down
+                up = down if math.isnan(down) else down
                 arrow_up[i] = up
             else:
                 previous_up = up_values[i-1] if i > 0 else np.nan
-                up = max(max_low, previous_up) if pd.notna(previous_up) else max_low
+                up = max(max_low, previous_up) if not math.isnan(previous_up) else max_low
             level = up
         else:
             if i > 0 and previous_trend != 1:
-                down = up if pd.notna(up) else down
+                down = up if not math.isnan(up) else down
                 arrow_down[i] = down
             else:
                 previous_down = down_values[i-1] if i > 0 else np.nan
-                down = min(min_high, previous_down) if pd.notna(previous_down) else min_high
+                down = min(min_high, previous_down) if not math.isnan(previous_down) else min_high
             level = down
 
         trend_values[i] = trend
         ht[i] = level
         up_values[i] = up
         down_values[i] = down
-        if pd.notna(level) and pd.notna(deviation.iloc[i]):
-            atr_high[i] = level + deviation.iloc[i]
-            atr_low[i] = level - deviation.iloc[i]
+        if not math.isnan(level) and not math.isnan(deviation[i]):
+            atr_high[i] = level + deviation[i]
+            atr_low[i] = level - deviation[i]
 
     df["ht"] = ht
     df["halftrend"] = trend_values

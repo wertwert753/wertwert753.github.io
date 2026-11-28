@@ -17,17 +17,25 @@ from pydantic import BaseModel, Field
 from trading_service import TradingService
 
 APP_DIR = Path(__file__).resolve().parent
+load_dotenv(APP_DIR / "finnhub.env")
+load_dotenv(APP_DIR / "tastytrade.env")
 service = TradingService(APP_DIR / "trading_dashboard.sqlite3")
 refresh_lock = asyncio.Lock()
 
 
 async def refresh_worker():
     while True:
+        started = asyncio.get_running_loop().time()
         try:
             async with refresh_lock:
                 await asyncio.to_thread(service.refresh)
         except Exception as exc:
             service.last_error = f"Refresh failed: {exc}"
+        await asyncio.sleep(max(0, 5 - (asyncio.get_running_loop().time() - started)))
+
+
+async def sentiment_worker():
+    while True:
         try:
             from sentiment_scheduler import run_due_sentiment
             await asyncio.to_thread(run_due_sentiment, APP_DIR / "trading_dashboard.sqlite3")
@@ -38,15 +46,14 @@ async def refresh_worker():
 
 @asynccontextmanager
 async def lifespan(_app):
-    task = asyncio.create_task(refresh_worker())
+    tasks = [asyncio.create_task(worker()) for worker in
+             (service.feed.run, service.feed.backfill_minutes, refresh_worker, sentiment_worker)]
     try:
         yield
     finally:
-        task.cancel()
-        try:
-            await task
-        except asyncio.CancelledError:
-            pass
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
 
 
 app = FastAPI(title="StockTrader", docs_url=None, redoc_url=None, lifespan=lifespan)
@@ -94,7 +101,7 @@ def home():
 
 @app.get("/api/state")
 def get_state(request: Request):
-    return {**service.snapshot, "last_error": service.last_error,
+    return {**service.snapshot, "last_error": service.last_error, "period_options": service.settings["periods"],
             "access_mode": "local" if is_local_request(request) else "view-only"}
 
 
@@ -104,7 +111,10 @@ async def update_settings(request: Controls, _local=Depends(is_local_request)):
         raise HTTPException(403, "Settings can only be changed on the StockTrader host.")
     async with refresh_lock:
         previous_environment = service.settings["environment"]
-        service.configure(request.settings)
+        try:
+            service.configure(request.settings)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
         if service.settings["environment"] != previous_environment:
             snapshot = await asyncio.to_thread(service.refresh)
             return {"ok": True, "snapshot": snapshot}
@@ -144,14 +154,7 @@ async def controls(request: Controls, _local=Depends(is_local_request)):
 
 @app.get("/api/sentiment/universe")
 def sentiment_universe():
-    from market_data import fetch_most_active_symbols
-    from observed_universe import load_observed_symbols
-    symbols = load_observed_symbols(APP_DIR / "trading_dashboard.sqlite3")
-    if not symbols:
-        try:
-            symbols = fetch_most_active_symbols()
-        except Exception as exc:
-            raise HTTPException(503, f"Could not load the observed stocks: {exc}") from exc
+    symbols = list(service.observed_symbols or [])
     return {"symbols": symbols}
 
 
@@ -168,7 +171,7 @@ def sentiment(request: SentimentRequest, _local=Depends(is_local_request)):
         articles, errors = fetch_stock_articles(symbols, per_symbol=max(1, min(8, request.per_symbol)),
                                                 lookback_days=max(1, min(30, request.lookback_days)))
     except Exception as exc:
-        raise HTTPException(502, f"Yahoo article fetch failed: {exc}") from exc
+        raise HTTPException(502, f"Finnhub article fetch failed: {exc}") from exc
     scores, scoring_error = {}, ""
     if articles:
         try:
@@ -194,6 +197,5 @@ def sentiment(request: SentimentRequest, _local=Depends(is_local_request)):
 
 if __name__ == "__main__":
     import uvicorn
-    load_dotenv("tastytrade.env")
-    uvicorn.run("stocktrader:app", host=os.getenv("STOCKTRADER_HOST", "0.0.0.0"),
+    uvicorn.run(app, host=os.getenv("STOCKTRADER_HOST", "0.0.0.0"),
                 port=int(os.getenv("STOCKTRADER_PORT", "8765")), reload=False)

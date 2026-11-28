@@ -355,7 +355,7 @@ tr:last-child td { border-bottom: 0; }
     <div id="controls"></div>
 
     <div class="field">
-        <label>Fallback symbols</label>
+        <label for="manual-symbols">Watchlist (50 symbols max, holdings get priority)</label>
         <input id="manual-symbols" placeholder="NVDA, AAPL, MSFT">
     </div>
 
@@ -426,7 +426,7 @@ tr:last-child td { border-bottom: 0; }
         <div>
             <h1>Article sentiment</h1>
             <div class="subtitle">
-                Yahoo Finance headlines analyzed using FinBERT.
+                Finnhub headlines analyzed using FinBERT.
             </div>
         </div>
     </div>
@@ -493,18 +493,19 @@ const metric = (name, value, sub="") =>
         ${sub ? `<em>${esc(sub)}</em>` : ""}
     </div>`;
 
+let periodOptions = {};
 const definitions = [
     ["environment","Environment","select",["Sandbox","Production"],"Sandbox"],
-    ["interval","Candlestick interval","select",["1m","5m","15m","30m","60m"],"1m"],
-    ["period","Yahoo history","select",["7d","5d","30d","60d"],"7d"],
+    ["interval","Candlestick interval","select",["5s","15s","1m","5m","15m","30m","60m"],"5s"],
+    ["period","Candle lookback","select",["5m","15m","7d"],"5m"],
     ["amplitude","HalfTrend amplitude","number",1,10,2],
     ["channel_deviation","ATR channel deviation","number",0,10,2],
     ["initial_capital","Simulator starting capital ($)","number",1,100000,500],
-    ["sim_allocation_pct","Simulator allocation (%)","number",1,100,20],
+    ["sim_allocation_pct","Simulator allocation (%)","number",1,100,5],
     ["allocation_pct","Max equity per position (%)","number",1,25,5],
     ["max_portfolio_pct","Maximum exposure (%)","number",10,100,50],
     ["max_order_notional","Maximum order ($)","number",25,10000,100],
-    ["max_gap_pct","Maximum quote gap (%)","number",.1,5,.5],
+    ["max_gap_pct","Maximum last-trade gap (%)","number",.1,5,.5],
     ["daily_loss_pct","Daily loss limit (%)","number",.5,10,2]
 ];
 
@@ -546,6 +547,14 @@ function buildControls() {
     });
 
     root.appendChild(fragment);
+}
+
+function syncPeriods(preferred = $("cfg-period").value) {
+    const interval = $("cfg-interval").value;
+    const period = $("cfg-period");
+    const allowed = periodOptions[interval] || ["7d"];
+    period.replaceChildren(...allowed.map(value => new Option(value, value)));
+    period.value = allowed.includes(preferred) ? preferred : allowed[allowed.length - 1];
 }
 
 function settings() {
@@ -912,6 +921,14 @@ function render(d) {
         " · " + (d.refreshed_at || "");
 
     let html = "";
+    const feed = d.market_data;
+    if (feed) {
+        html += `<div class="notice">Finnhub ${feed.connected ? "connected" : "offline"} ·
+            ${esc(d.interval)} candles · Trades received for ${feed.seen} of ${feed.requested} symbols
+            ${feed.waiting.length ? `<details><summary>Awaiting trades</summary>${esc(feed.waiting.join(", "))}</details>` : ""}
+            ${feed.local_minute_history ? "<div>Finnhub declined historical downloads. Minute charts use saved candles and fill in as live trades arrive.</div>" : ""}
+        </div>`;
+    }
 
     html += (d.warnings || []).map(x =>
         `<div class="notice warning">${esc(x)}</div>`
@@ -990,9 +1007,7 @@ function render(d) {
 
     html += table("Latest HalfTrend signals",d.signals || []);
 
-    const symbols = [...new Set(
-        (d.signals || []).map(x => x.symbol).filter(Boolean)
-    )];
+    const symbols = Object.keys(d.bars || {});
 
     if (symbols.length) {
         html += `
@@ -1048,7 +1063,6 @@ async function refresh() {
 async function loadSymbols() {
     const el = $("news-symbols");
 
-    if (el.options.length) return;
 
     try {
         const data = await call("/api/sentiment/universe");
@@ -1062,7 +1076,7 @@ async function loadSymbols() {
             fragment.appendChild(option);
         });
 
-        el.appendChild(fragment);
+        el.replaceChildren(fragment);
     } catch(e) {
         $("news-result").textContent = e.message;
     }
@@ -1090,7 +1104,7 @@ async function loadSelectedEnvironment() {
 
         $("news-result").insertAdjacentHTML("beforeend",
             `<div class="notice warning">
-                Sentiment was measured, but environment refresh failed:
+                Environment refresh failed:
                 ${esc(e.message)}
             </div>`);
     }
@@ -1105,7 +1119,7 @@ async function runSentiment() {
     root.textContent = "Scoring articles with FinBERT...";
 
     try {
-        await loadSymbols();
+        if (!$("news-symbols").options.length) await loadSymbols();
 
         const result = await call("/api/sentiment", {
             symbols:[...$("news-symbols").selectedOptions]
@@ -1140,8 +1154,7 @@ async function runSentiment() {
 
         root.innerHTML = html;
 
-        // Preserve the required sentiment-before-environment sequence.
-        await loadSelectedEnvironment();
+        await refresh();
 
     } catch(e) {
         root.innerHTML =
@@ -1222,13 +1235,14 @@ function restoreSettings() {
         Object.keys(saved).forEach(k => {
             const el = $("cfg-" + k);
 
-            if (el) el.value = saved[k];
+            if (el && k !== "period") el.value = saved[k];
 
             if (k === "symbols")
                 $("manual-symbols").value =
                     Array.isArray(saved[k]) ? saved[k].join(", ") : "";
         });
 
+        syncPeriods(saved.period);
         $("equity-start").value =
             localStorage.getItem("stocktrader-equity-start") || "";
 
@@ -1245,13 +1259,12 @@ async function init() {
         </div>
     `);
 
-    restoreSettings();
+    $("cfg-interval").addEventListener("change", () => syncPeriods());
 
     $("controls").addEventListener("change", e => {
     if (e.target.id === "cfg-environment") {
         clearTimeout(settingsTimer);
         saveSettings();
-        loadSelectedEnvironment();
     } else {
         scheduleSave(200);
     }
@@ -1277,11 +1290,19 @@ async function init() {
     $("manual-symbols").addEventListener("input",() => scheduleSave());
     $("manual-symbols").addEventListener("change",() => scheduleSave(200));
 
-    // Load sentiment universe first, then score it.
-    // Avoid the old startup sequence of multiple redundant refreshes.
+    // Apply the saved watchlist before starting any optional news analysis.
     try {
+        const current = await call("/api/state");
+        periodOptions = current.period_options;
+        syncPeriods();
+        restoreSettings();
+        if (Array.isArray(current.watchlist)) {
+            $("manual-symbols").value = (current.watchlist || []).join(", ");
+        }
+        if (current.access_mode === "view-only") render(current);
+        else await loadSelectedEnvironment();
         await loadSymbols();
-        await runSentiment();
+        if (current.access_mode !== "view-only") runSentiment();
     } catch(e) {
         $("status").textContent = "Initialization error · " + e.message;
     }
@@ -1293,11 +1314,11 @@ document.addEventListener("visibilitychange",() => {
         refresh();
 });
 
-// One dashboard refresh per minute, without overlapping requests.
+// Poll the cached snapshot at the shortest candle interval.
 setInterval(() => {
     if (!document.hidden && activeTab === "dash")
         refresh();
-},60000);
+},5000);
 
 init();
 </script>

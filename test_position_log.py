@@ -29,7 +29,7 @@ class PositionLogTests(unittest.TestCase):
         self.simulate(AAA="BUY", BBB="SELL")
         self.now = self.now.replace(minute=1)
         self.simulate(AAA="SELL")
-        self.service.yahoo_prices = {"BBB": 9}
+        self.service.market_prices = {"BBB": 9}
         self.service.close_all_positions()
         self.service.close_all_positions()
         self.now = self.now.replace(minute=2)
@@ -74,11 +74,7 @@ class PositionLogTests(unittest.TestCase):
         def refresh():
             self.service.settings["environment"] = self.service.environment = "Production"
             self.service.client, self.service.account_number = broker, "test-account"
-            with (patch("trading_service.fetch_most_active_symbols", return_value=[]),
-                  patch("trading_service.fetch_yfinance_ohlc", return_value={}),
-                  patch("trading_service.fetch_yfinance_delayed_closes", return_value={}),
-                  patch.object(self.service, "_broker_quotes", return_value={})):
-                self.service.refresh()
+            self.service.refresh()
         broker.get_positions.return_value = []
         refresh()
         broker.get_orders.return_value = [{"status": "Live", "legs": [{"symbol": "AAA"}]}]

@@ -6,22 +6,24 @@ import math
 from pathlib import Path
 import sqlite3
 import threading
-import time
-import uuid
 from zoneinfo import ZoneInfo
 
 import pandas as pd
 
-from market_data import fetch_most_active_symbols, fetch_yfinance_delayed_closes, fetch_yfinance_ohlc
-from observed_universe import save_observed_symbols
+from market_data import FinnhubFeed, INTERVAL_SECONDS
+from observed_universe import load_observed_symbols, save_observed_symbols
 from position_log import PositionLog, record_position
 from sentiment_store import load_sentiment_snapshot, sentiment_priority
 from strategy import crossover_signals, get_last_signal
 from tastytrade_client_orders import PRODUCTION_URL, SANDBOX_URL, TastytradeAPIError, TastytradeClient
 
 PT, ET = ZoneInfo("America/Los_Angeles"), ZoneInfo("America/New_York")
-INTERVAL_MINUTES = {"1m": 1, "5m": 5, "15m": 15, "30m": 30, "60m": 60}
+WATCHLIST_LIMIT = 50
 TERMINAL_ORDER_STATES = {"filled", "cancelled", "canceled", "rejected", "expired"}
+
+
+def lookback_days(period):
+    return pd.Timedelta(period) / pd.Timedelta(days=1)
 
 
 def number(obj, *keys, default=0.0):
@@ -61,14 +63,15 @@ class TradingService:
         self.accounts = []
         self.auto_enabled = False
         self.last_error = ""
-        self.yahoo_prices = {}
+        self.market_prices = {}
         self.settings = {
-            "environment": "Sandbox", "interval": "1m", "period": "7d",
+            "environment": "Sandbox", "interval": "5s", "period": "7d",
             "amplitude": 2, "channel_deviation": 2.0, "initial_capital": 500.0,
             "sim_allocation_pct": 20, "allocation_pct": 5,
             "max_portfolio_pct": 50, "max_order_notional": 100.0,
             "max_gap_pct": 0.5, "daily_loss_pct": 2.0,
-            "symbols": [], "periods": {"1m": ["7d"], "5m": ["5d", "30d", "60d"],
+            "symbols": [], "periods": {"5s": ["1m", "5m", "15m", "7d"],
+                       "15s": ["5m", "15m", "30m", "1h", "7d"], "1m": ["7d"], "5m": ["5d", "30d", "60d"],
                        "15m": ["5d", "30d", "60d"], "30m": ["5d", "30d", "60d"],
                        "60m": ["5d", "30d", "60d"]},
         }
@@ -79,11 +82,21 @@ class TradingService:
         self.last_opening_scan_day = None
         self.finished = True # close all positions button spam safety flag
         self.init_db()
+        self.feed = FinnhubFeed(self.db_path)
+        self.default_watchlist = self._load_watchlist(
+            "default", load_observed_symbols(self.db_path) or ["NVDA", "AAPL", "MSFT"])
+        self.settings["symbols"] = self._load_watchlist("watchlist", self.default_watchlist)
+        self.production_holdings = self._load_symbols("production_holdings")
+        self.observed_symbols = None
         self.position_log = PositionLog(self.db_path)
+        self.update_subscriptions()
+        self.snapshot.update(watchlist=self.settings["symbols"], interval=self.settings["interval"], period=self.settings["period"],
+                             market_data=self.feed.status())
 
     def init_db(self):
         with sqlite3.connect(self.db_path) as db:
             db.executescript("""
+            CREATE TABLE IF NOT EXISTS feed_symbol_lists(list_name TEXT,symbol TEXT,position INTEGER,PRIMARY KEY(list_name,symbol));
             CREATE TABLE IF NOT EXISTS baseline(account_key TEXT PRIMARY KEY,nlv REAL NOT NULL,started_at TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS equity(id INTEGER PRIMARY KEY,account_key TEXT NOT NULL,timestamp TEXT NOT NULL,net_liquidating_value REAL NOT NULL,cash REAL NOT NULL);
             CREATE TABLE IF NOT EXISTS signal_events(account_key TEXT NOT NULL,symbol TEXT NOT NULL,signal_time TEXT NOT NULL,side TEXT NOT NULL,status TEXT NOT NULL,details TEXT NOT NULL,external_id TEXT NOT NULL,created_at TEXT NOT NULL,PRIMARY KEY(account_key,symbol,signal_time,side));
@@ -93,11 +106,55 @@ class TradingService:
             CREATE TABLE IF NOT EXISTS sandbox_sim_equity_adjustments(id INTEGER PRIMARY KEY,account_key TEXT NOT NULL,timestamp TEXT NOT NULL,amount REAL NOT NULL);
             """)
 
+    def _load_symbols(self, name):
+        with sqlite3.connect(self.db_path) as db:
+            return [r[0] for r in db.execute(
+                "SELECT symbol FROM feed_symbol_lists WHERE list_name=? ORDER BY position", (name,))]
+
+    def _save_symbols(self, name, symbols):
+        with sqlite3.connect(self.db_path) as db:
+            db.execute("DELETE FROM feed_symbol_lists WHERE list_name=?", (name,))
+            db.executemany("INSERT INTO feed_symbol_lists VALUES(?,?,?)",
+                           ((name, symbol, i) for i, symbol in enumerate(symbols)))
+
+    def _load_watchlist(self, name, fallback):
+        saved = self._load_symbols(name)
+        symbols = (saved or fallback)[:WATCHLIST_LIMIT]
+        if saved != symbols:
+            self._save_symbols(name, symbols)
+        return symbols
+
+    def update_subscriptions(self):
+        with self.lock:
+            sandbox = [p["symbol"] for p in self._sim_positions(self.settings)]
+            ordered = list(dict.fromkeys(self.production_holdings + sandbox + self.settings["symbols"]))
+            symbols = ordered[:WATCHLIST_LIMIT]
+            self.deferred_symbols = ordered[WATCHLIST_LIMIT:]
+            if symbols != self.observed_symbols:
+                save_observed_symbols(self.db_path, symbols)
+                self.observed_symbols = symbols
+            self.feed.configure(symbols, self.settings["interval"], lookback_days(self.settings["period"]))
+            return symbols
+
     def configure(self, values):
         with self.lock:
             if "environment" in values and values["environment"] != self.settings["environment"]:
                 self.auto_enabled = False
-            for key in self.settings:
+            if values.get("interval", self.settings["interval"]) not in INTERVAL_SECONDS:
+                raise ValueError("Unknown candlestick interval.")
+            if "symbols" in values:
+                symbols = values["symbols"]
+                if not isinstance(symbols, list) or not all(isinstance(s, str) for s in symbols):
+                    raise ValueError("The watchlist must be a list of stock symbols.")
+                symbols = list(dict.fromkeys(s.strip().upper() for s in symbols if s.strip())) or list(self.default_watchlist)
+                if any(len(s) > 30 or not s.replace("-", "").replace(".", "").isalnum() for s in symbols):
+                    raise ValueError("Invalid stock symbol in the watchlist.")
+                if len(symbols) > WATCHLIST_LIMIT:
+                    raise ValueError(f"The watchlist supports up to {WATCHLIST_LIMIT} unique symbols.")
+                if symbols != self.settings["symbols"]:
+                    self._save_symbols("watchlist", symbols)
+                    self.settings["symbols"] = symbols
+            for key in self.settings.keys() - {"symbols", "periods"}:
                 if key in values:
                     self.settings[key] = values[key]
             interval = self.settings["interval"]
@@ -105,6 +162,7 @@ class TradingService:
             allowed = self.settings["periods"].get(interval, ["5d"])
             if self.settings["period"] not in allowed:
                 self.settings["period"] = allowed[-1]
+            self.update_subscriptions()
 
     def set_virtual_equity(self, value):
         """Adjust Sandbox equity without altering the persisted trade ledger."""
@@ -197,7 +255,7 @@ class TradingService:
                 ).fetchall()
 
             for symbol, quantity, average_price, last_price in open_positions:
-                mark = float(self.yahoo_prices.get(symbol, last_price) or last_price or 0.0)
+                mark = float(self.market_prices.get(symbol, last_price) or last_price or 0.0)
                 quantity = float(quantity)
                 if mark <= 0 or quantity == 0:
                     continue
@@ -261,6 +319,7 @@ class TradingService:
             auto = self.auto_enabled
         warnings = []
         production = cfg["environment"] == "Production"
+        broker_ready = False
         if production and client and env == cfg["environment"] and account:
             try:
                 balance = payload(client.get_balances(account))
@@ -272,6 +331,12 @@ class TradingService:
                 balance, positions, orders = {}, [], []
                 warnings.append(self.last_error)
             else:
+                broker_ready = True
+                held = list(dict.fromkeys(str(p.get("underlying-symbol") or p.get("symbol")).upper()
+                                          for p in positions if p.get("underlying-symbol") or p.get("symbol")))
+                if held != self.production_holdings:
+                    self._save_symbols("production_holdings", held)
+                    self.production_holdings = held
                 try:
                     self.position_log.observe_broker(account, positions, orders, positions_as_of)
                 except (ValueError, TypeError, KeyError, ArithmeticError, sqlite3.Error) as exc:
@@ -279,38 +344,26 @@ class TradingService:
         else:
             balance, positions, orders = {}, [], []
 
-        try:
-            symbols = fetch_most_active_symbols()
-            universe_ok = True
-        except Exception as exc:
-            universe_ok = False
-            warnings.append(f"Yahoo Most Actives unavailable: {exc}")
-            symbols = cfg.get("symbols") or ["NVDA", "AAPL", "MSFT"]
-        held = [str(p.get("underlying-symbol", p.get("symbol", ""))).upper()
-                for p in positions if isinstance(p, dict)]
-        symbols = list(dict.fromkeys(symbols + [s for s in held if s]))
-        save_observed_symbols(self.db_path, symbols)
-        try:
-            ohlc = fetch_yfinance_ohlc(symbols, period=cfg["period"], interval=cfg["interval"], auto_adjust=False)
-        except Exception as exc:
-            warnings.append(f"Yahoo OHLC download failed: {exc}")
-            ohlc = {}
-
-        signals, usable, bars = {}, {}, {}
-        sentiment = load_sentiment_snapshot(self.db_path, max_age_hours=24)
+        symbols = self.update_subscriptions()
+        if self.deferred_symbols:
+            warnings.append(f"The {WATCHLIST_LIMIT} Finnhub slots are full. Holdings have priority. "
+                            f"Outside the live feed: {', '.join(self.deferred_symbols)}.")
         now = pd.Timestamp(datetime.now(ET))
+        seconds = INTERVAL_SECONDS[cfg["interval"]]
+        ohlc = self.feed.frames(symbols, seconds, lookback_days(cfg["period"]), now.timestamp())
+        feed_status = self.feed.status()
+        warnings.extend(msg for msg in (feed_status["error"], feed_status["history_error"]) if msg)
+        signals, bars = {}, {}
+        sentiment = load_sentiment_snapshot(self.db_path, max_age_hours=24)
         opening_scan = self.in_beginning_window(now) and self.last_opening_scan_day != now.date()
-        mins = INTERVAL_MINUTES[cfg["interval"]]
         frames = {}
         for symbol, frame in ohlc.items():
-            if len(frame) < max(10, int(cfg["amplitude"]) + 1):
-                continue
             result = crossover_signals(frame, amplitude=int(cfg["amplitude"]),
                                        channel_deviation=float(cfg["channel_deviation"]))
             stamp = pd.Timestamp(frame.index[-1])
             if stamp.tzinfo is None:
                 stamp = stamp.tz_localize(ET)
-            bar_end = stamp + pd.Timedelta(minutes=mins)
+            bar_end = stamp + pd.Timedelta(seconds=seconds)
             if bar_end.tz_convert("UTC") > now:
                 frame, result = frame.iloc[:-1], result.iloc[:-1]
                 if frame.empty:
@@ -318,10 +371,22 @@ class TradingService:
                 stamp = pd.Timestamp(frame.index[-1])
                 if stamp.tzinfo is None:
                     stamp = stamp.tz_localize(ET)
-                bar_end = stamp + pd.Timedelta(minutes=mins)
+                bar_end = stamp + pd.Timedelta(seconds=seconds)
             if frame.empty:
                 continue
 
+            bars[symbol] = {"time": [str(x) for x in frame.index[-300:]],
+                            "open": frame.Open.tail(300).astype(float).tolist(),
+                            "high": frame.High.tail(300).astype(float).tolist(),
+                            "low": frame.Low.tail(300).astype(float).tolist(),
+                            "close": frame.Close.tail(300).astype(float).tolist(),
+                            "volume": frame.Volume.tail(300).astype(float).tolist(),
+                            "halftrend": result.halftrend.tail(300).astype(object).where(pd.notna(result.halftrend.tail(300)), None).tolist(),
+                            "buy": frame.Close.tail(300).astype(object).where(result.buy_signal.tail(300), None).tolist(),
+                            "sell": frame.Close.tail(300).astype(object).where(result.sell_signal.tail(300), None).tolist(),
+                            "signal": result.signal.tail(300).fillna("").tolist()}
+            if len(frame) < max(10, int(cfg["amplitude"]) + 1):
+                continue
             # Execution must use the same completed candles as the dashboard.
             frames[symbol] = result
 
@@ -343,65 +408,25 @@ class TradingService:
 
             record = {"symbol": symbol, "signal": side, "signal_time": signal_time,
                       "close": close, "bar_age_seconds": round(age),
-                      "universe_ok": universe_ok,
+                      "entry_data_ready": feed_status["connected"] and age <= max(30, 2 * seconds),
                       "sentiment": sentiment.get(symbol), "priority": sentiment_priority(side, sentiment.get(symbol))[1],
                       "latest_signal":last_side, "latest_signal_time":last_signal_time}
             signals[symbol] = record
-            usable[symbol] = frame
-            bars[symbol] = {"time": [str(x) for x in frame.index[-300:]],
-                            "open": frame.Open.tail(300).astype(float).tolist(),
-                            "high": frame.High.tail(300).astype(float).tolist(),
-                            "low": frame.Low.tail(300).astype(float).tolist(),
-                            "close": frame.Close.tail(300).astype(float).tolist(),
-                            "halftrend": result.halftrend.tail(300).astype(object).where(pd.notna(result.halftrend.tail(300)), None).tolist(),
-                            "buy": frame.Close.tail(300).astype(object).where(result.buy_signal.tail(300), None).tolist(),
-                            "sell": frame.Close.tail(300).astype(object).where(result.sell_signal.tail(300), None).tolist(),
-                            "signal": result.signal.tail(300).fillna("").tolist()}
-        quote_map = {}
-        if production and client and account:
-            try:
-                quote_map = self._broker_quotes(client, symbols)
-            except Exception as exc:
-                warnings.append(f"Tastytrade quotes unavailable: {exc}")
-        self.yahoo_prices = {}
-        for symbol, frame in usable.items():
-            if not frame.empty and float(frame.Close.iloc[-1]) > 0:
-                self.yahoo_prices[symbol] = float(frame.Close.iloc[-1])
-        try:
-            fallback = fetch_yfinance_delayed_closes(list(set(usable) | set(held) | set(symbols)), period="5d")
-            for symbol, pair in fallback.items():
-                if pair and float(pair[0]) > 0:
-                    self.yahoo_prices.setdefault(symbol, float(pair[0]))
-        except Exception as exc:
-            warnings.append(f"Yahoo delayed-price fallback unavailable: {exc}")
-
+        self.market_prices = self.feed.prices(datetime.now(ET).timestamp())
         positions_out = []
         if production:
             for item in positions:
                 symbol = str(item.get("underlying-symbol", item.get("symbol", ""))).upper()
                 qty = number(item, "quantity") * (-1 if str(item.get("quantity-direction", "Long")).lower() == "short" else 1)
-                mark = number(quote_map.get(symbol, {}), "mark", "mid", "last", default=self.yahoo_prices.get(symbol, 0))
+                mark = self.market_prices.get(symbol)
                 average = number(item, "average-open-price")
                 positions_out.append({"symbol": symbol, "quantity": qty, "average_price": average,
-                                      "mark": mark, "unrealized_pnl": (mark-average)*qty})
+                                      "mark": mark, "unrealized_pnl": (mark-average)*qty if mark is not None else None})
         else:
-            self._simulator(cfg, signals, self.yahoo_prices)
+            self._simulator(cfg, signals, self.market_prices)
             positions_out = self._sim_positions(cfg)
 
-        # Run normal production trading when automation is enabled.
-        # Always run the production closeout during the EOD window,
-        # even if automatic trading is disabled.
-        eod_closeout = (
-            production
-            and self.in_preclose_window()
-        )
-
-        if (
-            production
-            and client
-            and account
-            and env == cfg["environment"]
-        ):
+        if broker_ready:
             self._execute_orders(
                 cfg,
                 client,
@@ -410,8 +435,7 @@ class TradingService:
                 positions,
                 orders,
                 signals,
-                quote_map,
-                self.yahoo_prices,
+                self.market_prices,
                 warnings,
                 frames
             )
@@ -435,6 +459,7 @@ class TradingService:
             warnings.append(self.position_log.write_error)
         snapshot = {"environment": cfg["environment"], "signals": sorted(signals.values(), key=lambda x: x["priority"], reverse=True),
                     "positions": positions_out, "simulator": simulator, "equity": equity, "events": events,
+                    "market_data": feed_status, "interval": cfg["interval"], "period": cfg["period"], "watchlist": cfg["symbols"],
                     "bars": bars, "warnings": warnings, "connected": bool(client and env == cfg["environment"]),
                     "automation": bool(auto), "account_number": account,
                     "refreshed_at": datetime.now(PT).isoformat(timespec="seconds"),
@@ -453,38 +478,6 @@ class TradingService:
             db.execute("INSERT OR IGNORE INTO baseline(account_key,nlv,started_at) VALUES(?,?,?)", (account, nlv, now))
             row=db.execute("SELECT nlv FROM baseline WHERE account_key=?",(account,)).fetchone()
             return float(row[0]) if row else float(nlv)
-
-    def _broker_quotes(self, client, symbols):
-        def status_code(error):
-            import re
-            match=re.search(r"\((\d{3})\)",str(error))
-            return int(match.group(1)) if match else None
-        def request(batch):
-            last=None
-            for attempt in range(3):
-                try:
-                    response=client._request("GET","/market-data/by-type",params={"equity":",".join(batch)})
-                    data=payload(response)
-                    rows=data if isinstance(data,list) else data.get("items",data.get("quotes",[])) if isinstance(data,dict) else []
-                    return rows
-                except Exception as exc:
-                    last=exc; code=status_code(exc)
-                    if code is not None and code!=429 and code<500: break
-                    if attempt<2: time.sleep((0.5*(2**attempt))+(0.05*attempt))
-            raise last
-        try:
-            rows=request(symbols)
-        except Exception as exc:
-            code=status_code(exc)
-            if code==429 or (code is not None and code<500):
-                raise
-            rows=[]
-            for start in range(0,len(symbols),5):
-                try: rows.extend(request(symbols[start:start+5]))
-                except Exception as batch_exc:
-                    if status_code(batch_exc)==429: raise
-        return {str(q.get("symbol","")).upper(): {**q,"quote-source":"tastytrade"}
-                for q in rows if isinstance(q,dict) and q.get("symbol")}
 
     def _simulator_key(self):
         with sqlite3.connect(self.db_path) as db:
@@ -608,7 +601,7 @@ class TradingService:
                         )
 
                     elif q == 0:
-                        if not is_current_entry_signal(stamp, now_et):
+                        if not row.get("entry_data_ready", True) or not is_current_entry_signal(stamp, now_et):
                             continue
                         held = db.execute(
                             """
@@ -716,8 +709,7 @@ class TradingService:
         positions,
         orders,
         signals,
-        quotes,
-        yahoo_prices,
+        market_prices,
         warnings,
         frames
     ):
@@ -752,14 +744,7 @@ class TradingService:
         portfolio = []
 
         for symbol, quantity in qty_by.items():
-            mark = number(
-                quotes.get(symbol, {}),
-                "mark",
-                "mid",
-                "last",
-                default=yahoo_prices.get(symbol, 0)
-            )
-
+            mark = market_prices.get(symbol, 0)
             if quantity:
                 portfolio.append((symbol, quantity, mark))
 
@@ -975,6 +960,9 @@ class TradingService:
                 fractional_qty = not float(qty).is_integer()
 
                 try:
+                    mark, _ = self.feed.order_price(symbol, "SELL" if quantity > 0 else "BUY")
+                    if mark <= 0:
+                        raise ValueError("Waiting for a fresh Finnhub close price.")
 
                     # ---------------------------------------------
                     # Fractional position
@@ -1176,21 +1164,9 @@ class TradingService:
                 or (q < 0 and last_side == "SELL")
             )
 
-            qte = quotes.get(symbol, {})
-
-            bid = number(qte, "bid")
-            ask = number(qte, "ask")
-
-            price = yahoo_prices.get(symbol, 0)
-
-            source = "tastytrade"
-
-            if bid <= 0 or ask <= 0:
-
-                if price > 0:
-                    bid = price
-                    ask = price
-                    source = "Yahoo delayed close"
+            price, source = 0.0, ""
+            if symbol not in active and (contrarian_exit or (self.auto_enabled and not same_direction)):
+                price, source = self.feed.order_price(symbol, side)
 
             action = None
             qty = 0
@@ -1225,19 +1201,14 @@ class TradingService:
 
             if contrarian_exit:
 
-                whole_share_market_close = (
-                    not fractional and float(abs(q)).is_integer()
-                )
-
                 if (
-                    not whole_share_market_close
-                    and (bid <= 0 or ask <= 0 or ask < bid)
+                    symbol not in active and price <= 0
                 ):
 
                     status = "Close blocked"
 
                     details = (
-                        "No usable two-sided quote for fractional contrarian exit."
+                        "No fresh Finnhub price for contrarian exit."
                     )
 
                 elif symbol in active:
@@ -1349,13 +1320,12 @@ class TradingService:
                         "Working broker order exists for symbol."
                     )
 
-                elif not row.get("universe_ok", True):
-
+                elif not row.get("entry_data_ready", True):
                     status = "Blocked"
-
-                    details = (
-                        "Most Actives unavailable; new entries paused."
-                    )
+                    details = "Waiting for a recent completed Finnhub candle."
+                elif any(mark <= 0 for _, _, mark in portfolio):
+                    status = "Blocked"
+                    details = "Waiting for Finnhub prices to value existing exposure."
 
                 elif dayloss:
 
@@ -1365,36 +1335,13 @@ class TradingService:
                         "Daily loss limit pauses new entries."
                     )
 
-                elif (
-                    bid <= 0
-                    or ask <= 0
-                    or ask < bid
-                ):
-
+                elif price <= 0:
                     status = "Blocked"
-
-                    details = "No usable quote."
-
-                elif (
-                    source == "tastytrade"
-                    and (
-                        number(row, "close") <= 0
-                        or abs(
-                            (
-                                ask if side == "BUY"
-                                else bid
-                            ) - number(row, "close")
-                        ) / number(row, "close") * 100
-                        > float(cfg["max_gap_pct"])
-                    )
-                ):
-
+                    details = "No fresh Finnhub price."
+                elif (number(row, "close") <= 0 or
+                      abs(price - row["close"]) / row["close"] * 100 > float(cfg["max_gap_pct"])):
                     status = "Blocked"
-
-                    details = (
-                        "Broker quote is too far from "
-                        "Yahoo signal close."
-                    )
+                    details = "Finnhub order price is too far from the signal candle close."
 
                 else:
 
@@ -1423,9 +1370,9 @@ class TradingService:
                         )
 
                         qty = (
-                            math.floor(budget / ask * 10000) / 10000
+                            math.floor(budget / price * 10000) / 10000
                             if fractional
-                            else math.floor(budget / ask)
+                            else math.floor(budget / price)
                         )
 
                         action = "Buy to Open"
@@ -1453,7 +1400,7 @@ class TradingService:
                             )
                         )
 
-                        qty = math.floor(budget / bid)
+                        qty = math.floor(budget / price)
 
                         action = "Sell to Open"
 
@@ -1465,11 +1412,7 @@ class TradingService:
 
                 try:
 
-                    limit = (
-                        bid
-                        if action.startswith("Sell")
-                        else ask
-                    )
+                    limit = price
 
                     if (
                         contrarian_exit
@@ -1532,11 +1475,7 @@ class TradingService:
                             f"{errors} {broker_warnings}"
                         )
 
-                    reference_price = (
-                        number(qte, "mark", "mid", "last", default=price)
-                        if contrarian_exit
-                        else limit
-                    )
+                    reference_price = price
                     order_notional = (
                         qty * reference_price if reference_price > 0 else None
                     )
@@ -1568,7 +1507,7 @@ class TradingService:
 
                     details = (
                         f"{action} {qty:g}; "
-                        f"quote source: {source}"
+                        f"price source: {source}"
                     )
 
                     # Prevent duplicate orders during this cycle.

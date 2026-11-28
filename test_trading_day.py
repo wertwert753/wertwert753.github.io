@@ -17,16 +17,18 @@ class TradingDayTests(unittest.TestCase):
         # Release SQLite connection cycles before Windows removes the test database.
         self.addCleanup(gc.collect)
         self.service = TradingService(Path(directory.name) / "test.sqlite3")
+        self.service.configure({"symbols": ["TEST"], "interval": "1m"})
+        self.service.feed.connected = True
         self.now = datetime(2026, 11, 23, 9, 35, tzinfo=ET)  # Monday
         clock = self.enterContext(patch("trading_service.datetime", wraps=datetime))
         clock.now.side_effect = lambda tz: self.now.astimezone(tz)
 
     def refresh(self, index, prices):
         bars = pd.DataFrame({key: prices for key in ("Open", "High", "Low", "Close")}, index=index)
+        bars["Volume"] = 1
         with (
-            patch("trading_service.fetch_most_active_symbols", return_value=["TEST"]),
-            patch("trading_service.fetch_yfinance_ohlc", return_value={"TEST": bars}),
-            patch("trading_service.fetch_yfinance_delayed_closes", return_value={}),
+            patch.object(self.service.feed, "frames", return_value={"TEST": bars}),
+            patch.object(self.service.feed, "prices", return_value={"TEST": prices[-1]}),
         ):
             return self.service.refresh()
 
@@ -69,6 +71,7 @@ class TradingDayTests(unittest.TestCase):
         broker.get_equity.return_value = {}
         broker.build_equity_order.return_value = {}
         broker.dry_run_order.return_value = {}
+        self.enterContext(patch.object(self.service.feed, "order_price", return_value=(10, "Finnhub last trade")))
         self.service.auto_enabled = True
         balance = {"cash-balance": 1000, "net-liquidating-value": 1000}
         prices = {"TEST": 10}
@@ -79,11 +82,11 @@ class TradingDayTests(unittest.TestCase):
             for stamp in ("2026-11-20 15:59:00", "2026-11-23T01:00:00+00:00", "", "invalid", fresh):
                 with self.subTest(side=side, stamp=stamp):
                     row = {"symbol": "TEST", "signal": side, "signal_time": stamp,
-                           "priority": 0, "sentiment": None}
+                           "priority": 0, "sentiment": None, "close": 10}
                     signals = {"TEST": row}
                     self.service._simulator(self.service.settings, signals, prices)
                     self.service._execute_orders(self.service.settings, broker, "TEST", balance, [], [],
-                                                 signals, {}, prices, [], {"TEST": frame})
+                                                 signals, prices, [], {"TEST": frame})
                     if stamp == fresh:
                         position, = self.service._sim_positions(self.service.settings)
                         self.assertEqual(position["quantity"] > 0, side == "BUY")
