@@ -250,6 +250,10 @@ th {
     text-transform: capitalize;
 }
 
+tr[data-position]:hover td, tr[data-position]:focus-visible td { background: #cbd5e1; }
+tr[data-position] { cursor: context-menu; }
+#position-menu { position: fixed; z-index: 100; padding: 4px; background: white;
+    border: 1px solid var(--border); border-radius: 6px; box-shadow: 0 3px 12px #0002; }
 tr:last-child td { border-bottom: 0; }
 
 .chart {
@@ -296,6 +300,25 @@ tr:last-child td { border-bottom: 0; }
 
 .toolbar button { width: auto; }
 
+#longterm { max-width: 1440px; }
+#longterm [hidden] { display: none !important; }
+.lt-views {
+    display: flex; flex-wrap: wrap; gap: 4px; border-bottom: 1px solid var(--border);
+    margin-bottom: 20px;
+}
+.lt-views button {
+    background: transparent; border: 0; border-bottom: 2px solid transparent;
+    padding: 11px 14px; color: #475569; cursor: pointer; font-weight: 650;
+}
+.lt-views button[aria-pressed=true] { color: var(--blue); border-bottom-color: var(--blue); }
+#longterm .toolbar { align-items: flex-end; }
+#longterm .toolbar .field { margin: 0; }
+#longterm .toolbar .field input { min-height: 36px; }
+#longterm .btn:disabled { opacity: .55; cursor: wait; }
+#longterm .panel { margin-bottom: 18px; }
+#longterm .table-wrap { max-height: 56vh; }
+#longterm thead th { position: sticky; top: 0; }
+
 #news-symbols {
     min-width: 220px;
     height: 160px;
@@ -330,17 +353,20 @@ tr:last-child td { border-bottom: 0; }
 </head>
 
 <body>
+<div id="position-menu" hidden><button id="position-close" class="btn btn-secondary" type="button">Close position</button></div>
 
 <header class="topbar">
     <div class="brand">Stock<span>Trader</span></div>
 
     <nav class="nav">
-        <button id="nav-dash" class="active" onclick="showTab('dash')">
+        <button id="nav-dash" class="active" aria-current="page" aria-controls="dash" onclick="showTab('dash')">
             Dashboard
         </button>
-        <button id="nav-news" onclick="showTab('news')">
+        <button id="nav-news" aria-controls="news" onclick="showTab('news')">
             Sentiment
         </button>
+        <button id="nav-daily" aria-controls="daily" onclick="showTab('daily')">Daily Trader</button>
+        <button id="nav-longterm" aria-controls="longterm" onclick="showTab('longterm')">Long-Term</button>
     </nav>
 
     <span id="status" class="status">Initializing...</span>
@@ -408,6 +434,7 @@ tr:last-child td { border-bottom: 0; }
 
 <main id="dashboard" class="content">
 
+    <div id="portfolio-summary">
     <div class="heading">
         <div>
             <h1>Trading dashboard</h1>
@@ -416,8 +443,146 @@ tr:last-child td { border-bottom: 0; }
     </div>
 
     <div class="notice">Loading portfolio data...</div>
+    </div>
+
+    <section id="equity-section" hidden>
+        <h3 id="equity-title" class="section"></h3>
+        <p id="equity-chart-message" class="caption" hidden></p>
+        <div id="equity-chart" class="chart"></div>
+    </section>
+    <div id="dashboard-activity"></div>
+    <section id="stock-section" hidden>
+        <h3 class="section">Technical analysis</h3>
+        <div class="field">
+            <label for="chart-symbol">Chart symbol</label>
+            <select id="chart-symbol"></select>
+        </div>
+        <p id="stock-chart-message" class="caption" hidden></p>
+        <div id="stock-chart" class="chart"></div>
+    </section>
 
 </main>
+</section>
+
+<section id="daily" class="content hidden" aria-labelledby="daily-title">
+    <div class="heading"><div><h1 id="daily-title">Daily Trader</h1></div></div>
+    <nav class="lt-views" aria-label="Daily Trader mode">
+        <button id="daily-paper-tab" aria-pressed="true" onclick="selectDaily('paper')">Paper</button>
+        <button id="daily-live-tab" aria-pressed="false" onclick="selectDaily('live')">Production</button>
+    </nav>
+    <p id="daily-paper-desc">$500 starting balance. At 9:00 a.m. Eastern, trending, popular, and recent business headlines identify stocks for research. Up to five equal-sized positions go long on the strongest positive scores and short on the strongest negative scores. Paper positions use fractional shares.
+    Entries require a fresh trade between 9:30 and 10:00 a.m. Positions settle at session close using the Yahoo daily close when available, or the last saved session price.</p>
+    <section id="daily-live-controls" class="panel" hidden>
+        <h2>Production account</h2>
+        <p>Reserve dollars from the shared tastytrade account. Morning entries buy positive-scoring stocks and sell short negative-scoring stocks that tastytrade lists as easy to borrow. Both use whole-share limit orders. Closing starts five minutes before the scheduled market close.</p>
+        <button id="daily-connect" class="btn btn-secondary" onclick="dailyControl('connect')">Connect tastytrade</button>
+        <div id="daily-live-settings" hidden>
+            <label for="daily-reserve">Dollar reserve</label>
+            <input id="daily-reserve" type="number" min="0" step="0.01" placeholder="0.00">
+            <button class="btn btn-secondary" onclick="dailyControl('reserve')">Save reserve</button>
+            <label for="daily-confirm">Type ENABLE DAILY LIVE to enable live entries</label>
+            <input id="daily-confirm" autocomplete="off">
+            <button id="daily-arm" class="btn" onclick="dailyControl('arm')">Enable live entries</button>
+            <button id="daily-pause" class="btn btn-secondary" onclick="dailyControl('pause')">Pause live entries</button>
+        </div>
+        <p id="daily-control-result" role="status"></p>
+    </section>
+    <p id="daily-note" class="caption" role="status"></p>
+    <div id="daily-results">
+    <div id="daily-summary" class="metrics"></div>
+    <section class="panel" aria-label="Daily simulator equity over time">
+        <h2>Equity over time</h2>
+        <p id="daily-equity-message" class="caption">Waiting for recorded equity.</p>
+        <div id="daily-equity-chart" class="chart" hidden></div>
+    </section>
+    <section class="panel"><h2>Position P&amp;L</h2>
+    <div id="daily-cards" class="metrics"></div>
+    <div style="overflow-x:auto"><table><thead><tr><th>Stock</th><th>Side</th><th>Status</th><th>Shares</th><th>Entry</th><th>Last mark</th><th>Mark time (ET)</th><th>P&amp;L</th><th>Return</th></tr></thead><tbody id="daily-positions"></tbody></table></div></section>
+    <section class="panel"><h2>Sentiment behind the trades</h2>
+    <p class="caption">Average FinBERT score across distinct discovery headlines and recent company news, on a scale of −100 to +100.</p>
+    <table><thead><tr><th>Stock</th><th>Score at selection</th><th>Morning research</th></tr></thead><tbody id="daily-scores"></tbody></table></section>
+    </div>
+</section>
+
+<section id="longterm" class="content hidden" aria-labelledby="lt-title">
+    <div class="heading">
+        <div>
+            <h1 id="lt-title">Long-term investing</h1>
+            <div id="lt-source" class="subtitle">Paper simulation</div>
+        </div>
+    </div>
+    <p id="lt-loading" class="caption" role="status">Loading model data…</p>
+    <div id="lt-load-error" class="notice error" role="alert" hidden>
+        <span id="lt-load-message"></span>
+        <button class="btn btn-secondary" onclick="loadLongTerm()">Retry</button>
+    </div>
+    <div id="lt-workspace" hidden>
+        <nav class="lt-views" aria-label="Long-term views">
+            <button id="lt-nav-ranks" aria-controls="lt-ranks" aria-pressed="true" onclick="longTermView('ranks')">Rankings</button>
+            <button id="lt-nav-paper" aria-controls="lt-paper" aria-pressed="false" onclick="longTermView('paper')">Paper portfolio</button>
+            <button id="lt-nav-live" aria-controls="lt-live" aria-pressed="false" onclick="longTermView('live')" hidden>Production</button>
+            <button id="lt-nav-replay" aria-controls="lt-replay" aria-pressed="false" onclick="longTermView('replay')">Backtest</button>
+        </nav>
+        <section id="lt-ranks" aria-label="Company rankings">
+            <form id="lt-rank-form" class="panel toolbar">
+                <div class="field"><label for="lt-as-of">Rankings as of</label><input id="lt-as-of" type="date" required></div>
+                <button class="btn btn-secondary">Update rankings</button>
+            </form>
+            <p id="lt-rank-note" class="caption" role="status"></p>
+            <div id="lt-rank-table"></div>
+        </section>
+        <section id="lt-paper" aria-label="Paper portfolio" hidden>
+            <div id="lt-account"></div>
+            <form id="lt-paper-form" class="panel toolbar" hidden>
+                <div class="field" id="lt-paper-start-field"><label for="lt-paper-start">Start date</label><input id="lt-paper-start" type="date" required></div>
+                <div class="field"><label for="lt-through">Simulate through</label><input id="lt-through" type="date" required></div>
+                <button id="lt-advance" class="btn btn-primary">Create paper portfolio</button>
+            </form>
+            <p id="lt-paper-note" class="caption" role="status"></p>
+            <button class="btn btn-secondary" type="button" id="lt-reload-paper" onclick="loadLongTermAccount()">Refresh portfolio</button>
+            <div id="lt-holdings"></div>
+        </section>
+        <section id="lt-live" aria-label="Long-term Production" hidden>
+            <h2 class="section">Long-term Production funds</h2>
+            <p class="caption">Set the share of Tastytrade account equity dedicated to long-term orders. Paper funds are managed in Paper portfolio.</p>
+            <button id="lt-connect" class="btn btn-secondary" onclick="liveAction('connect')">Connect Tastytrade</button>
+            <div id="lt-live-connected" hidden>
+                <p id="lt-live-account" class="caption"></p>
+                <div id="lt-live-metrics" class="metrics"></div>
+                <form id="lt-cap-form" class="panel toolbar">
+                    <div class="field"><label for="lt-cap">Long-term allocation (%)</label><input id="lt-cap" type="number" min="0" max="99.99" step="0.01" required></div>
+                    <button class="btn btn-secondary">Save allocation</button>
+                    <button type="button" class="btn btn-secondary" onclick="liveAction('state')">Refresh balances</button>
+                </form>
+                <form id="lt-order-form" class="panel toolbar">
+                    <div class="field"><label for="lt-order-symbol">Model order symbol</label><input id="lt-order-symbol" required list="lt-symbol-options" autocomplete="off"><datalist id="lt-symbol-options"></datalist></div>
+                    <button class="btn btn-secondary">Preview live order</button>
+                    <button class="btn btn-secondary" type="button" onclick="liveAction('rotation')">Preview next bond rotation order</button>
+                </form>
+                <form id="lt-confirm-form" class="panel" hidden>
+                    <p id="lt-confirm-details"></p>
+                    <div class="field"><label for="lt-confirm-phrase">Type ENABLE LIVE TRADING to submit this order</label><input id="lt-confirm-phrase" autocomplete="off" required pattern="ENABLE LIVE TRADING"></div>
+                    <button class="btn btn-danger">Submit to Tastytrade</button>
+                </form>
+                <div id="lt-live-holdings"></div>
+            </div>
+            <p id="lt-live-note" class="caption" role="status"></p>
+        </section>
+        <section id="lt-replay" aria-label="Historical backtest" hidden>
+            <form id="lt-replay-form" class="panel toolbar">
+                <div class="field"><label for="lt-start">Backtest start</label><input id="lt-start" type="date" required></div>
+                <div class="field"><label for="lt-end">Backtest end</label><input id="lt-end" type="date" required></div>
+                <button class="btn btn-primary">Run backtest</button>
+            </form>
+            <p id="lt-replay-note" class="caption" role="status"></p>
+            <div id="lt-replay-results"></div>
+            <section id="lt-chart-section" hidden>
+                <h3 class="section">Growth of initial capital</h3>
+                <p id="lt-chart-message" class="caption" hidden></p>
+                <div id="lt-chart" class="chart"></div>
+            </section>
+        </section>
+    </div>
 </section>
 
 <section id="news" class="content hidden">
@@ -472,7 +637,7 @@ let refreshing = false;
 let saving = false;
 let sentimentRunning = false;
 let settingsTimer = null;
-let lastChartSymbol = null;
+let preferredChartSymbol = null;
 
 const $ = id => document.getElementById(id);
 
@@ -496,8 +661,8 @@ const metric = (name, value, sub="") =>
 let periodOptions = {};
 const definitions = [
     ["environment","Environment","select",["Sandbox","Production"],"Sandbox"],
-    ["interval","Candlestick interval","select",["5s","15s","1m","5m","15m","30m","60m"],"5s"],
-    ["period","Candle lookback","select",["5m","15m","7d"],"5m"],
+    ["interval","Candlestick interval","select",["1s","5s","15s","1m","5m","15m","30m","60m"],"5s"],
+    ["period","Candle lookback","select",["5m","15m","7d"],"15m"],
     ["amplitude","HalfTrend amplitude","number",1,10,2],
     ["channel_deviation","ATR channel deviation","number",0,10,2],
     ["initial_capital","Simulator starting capital ($)","number",1,100000,500],
@@ -597,16 +762,389 @@ async function call(url, body) {
 }
 
 function showTab(name) {
+    dismissPositionMenu();
     activeTab = name;
-
-    $("dash").classList.toggle("hidden", name !== "dash");
-    $("news").classList.toggle("hidden", name !== "news");
-
-    $("nav-dash").classList.toggle("active", name === "dash");
-    $("nav-news").classList.toggle("active", name === "news");
-
+    for (const tab of ["dash", "longterm", "news", "daily"]) {
+        const selected = tab === name;
+        $(tab).classList.toggle("hidden", !selected);
+        const button = $("nav-" + tab);
+        button.classList.toggle("active", selected);
+        if (selected) button.setAttribute("aria-current", "page");
+        else button.removeAttribute("aria-current");
+    }
+    $("status").hidden = name === "longterm" || name === "daily";
+    if (name === "daily") openDaily();
+    if (name === "longterm") {
+        if (!longTermData) loadLongTerm();
+        else if (longTermPage === "paper") loadLongTermAccount();
+        else if (longTermPage === "replay") resizeLongTermChart();
+    }
     if (name === "news") loadSymbols();
 }
+
+let dailyBusy = false;
+let researchKey = "";
+let dailyMode = "paper", dailyAccount = null, dailyControlBusy = false, dailyOpened = false;
+async function openDaily() {
+    if (!dailyOpened && state?.access_mode !== "view-only") {
+        dailyOpened = true;
+        try {
+            const live = await call("/api/daily-trader/production");
+            if (live.armed) return selectDaily("live");
+        } catch { /* Paper remains accessible from view-only hosts. */ }
+    }
+    return loadDaily();
+}
+async function selectDaily(mode) {
+    if (dailyControlBusy) return;
+    if (dailyMode === "live" && mode === "paper" && dailyAccount) {
+        dailyControlBusy = true;
+        try {
+            await call("/api/daily-trader/production", {action:"pause",account:dailyAccount});
+            $("daily-control-result").textContent = "New live entries paused. Existing positions remain scheduled for closing.";
+        } catch (error) {
+            $("daily-control-result").textContent = error.message;
+            return;
+        } finally { dailyControlBusy = false; }
+    }
+    dailyMode = mode;
+    const live = mode === "live";
+    $("daily-paper-tab").setAttribute("aria-pressed", String(!live));
+    $("daily-live-tab").setAttribute("aria-pressed", String(live));
+    $("daily-paper-desc").hidden = live;
+    $("daily-live-controls").hidden = !live;
+    $("daily-results").hidden = true;
+    $("daily-note").textContent = "Loading…";
+    loadDaily();
+}
+async function dailyControl(action) {
+    if (dailyControlBusy) return;
+    dailyControlBusy = true;
+    try {
+        const reserve = $("daily-reserve").value;
+        await call("/api/daily-trader/production", {action, account:dailyAccount,
+            reserve:reserve === "" ? null : Number(reserve), confirmation:$("daily-confirm").value});
+        $("daily-confirm").value = "";
+        $("daily-control-result").textContent = {connect:"Connected.",reserve:"Reserve saved.",arm:"Live entries enabled.",pause:"Live entries paused. Existing positions remain scheduled for closing."}[action];
+        await loadDaily();
+    } catch (e) { $("daily-control-result").textContent = e.message; }
+    finally { dailyControlBusy = false; }
+}
+async function loadDaily() {
+    if (dailyBusy) return;
+    dailyBusy = true;
+    const mode = dailyMode, live = mode === "live";
+    try {
+        const d = await call(live ? "/api/daily-trader/production" : "/api/daily-simulator");
+        if (mode !== dailyMode) return;
+        if (live) {
+            dailyAccount = d.account || null;
+            $("daily-live-settings").hidden = !d.connected;
+            $("daily-connect").hidden = Boolean(d.connected);
+            $("daily-arm").disabled = d.armed || !d.budget;
+            $("daily-pause").disabled = !d.armed;
+            $("daily-note").textContent = [d.account, d.connected ? (d.armed ? "Live entries enabled" : "Live entries paused") : "Disconnected",
+                ...(d.pending || []).map(p => p.symbol + " " + p.action + " · " + p.status), d.coverage, d.error].filter(Boolean).join(" · ");
+            if (!d.connected) { $("daily-results").hidden = true; return; }
+        }
+        $("daily-results").hidden = false;
+        const positions = d.positions;
+        const pnl = positions.reduce((sum, p) => sum + p.pnl, 0);
+        if (!live) $("daily-note").textContent = [d.day, d.note, d.message].filter(Boolean).join(" · ");
+        $("daily-summary").innerHTML = (live ? metric("Dollar reserve",money(d.budget)) + metric("Available for entries",money(d.available)) : "") +
+            metric(live ? "Daily production equity" : "Paper equity", money(d.equity)) +
+            metric("Session P&L", money(pnl)) + metric("Open positions", positions.filter(p => !p.closed).length);
+        if (activeTab === "daily")
+            plotEquity($("daily-equity-chart"), $("daily-equity-message"), live ? "Daily production equity (ET)" : "Daily simulator equity (ET)",
+                       d.equity_history || [], "", "daily-" + mode);
+        $("daily-cards").innerHTML = positions.map(p => metric(p.symbol + " · " + (p.side || (p.shares < 0 ? "Short" : "Long")), money(p.pnl), p.closed ? "Realized" : "Unrealized")).join("");
+        $("daily-positions").innerHTML = positions.map(p => {
+            const time = p.marked ? new Date(p.marked * 1000).toLocaleTimeString("en-US", {timeZone:"America/New_York"}) : "Broker mark";
+            const age = (p.closed || Date.now()/1000) - p.marked;
+            const short = p.side === "Short" || p.shares < 0;
+            return `<tr><td>${esc(p.symbol)}</td><td>${short ? "Short" : "Long"}</td><td>${p.closed ? "Closed" : "Open"}</td>
+                <td>${Math.abs(p.shares)}</td><td>${money(p.entry)}</td><td>${money(p.mark)}</td>
+                <td>${time}${age > 60 ? " · stale mark" : ""}</td><td>${money(p.pnl)}</td>
+                <td>${pct((short ? -100 : 100)*(p.mark/p.entry-1))}</td></tr>`;
+        }).join("") || '<tr><td colspan="9">No positions for this session.</td></tr>';
+        const key = JSON.stringify([d.day, d.research]);
+        if (researchKey !== key) {
+            $("daily-scores").innerHTML = d.research.map(r => {
+                const articles = r.articles.map(a => {
+                    const title = /^https?:\/\//i.test(a.url) ? `<a href="${esc(a.url)}" target="_blank" rel="noopener noreferrer">${esc(a.title)}</a>` : esc(a.title);
+                    return `<li>${title} · ${esc(a.publisher)} · ${esc(a.source)} · ${esc(a.score)}</li>`;
+                }).join("");
+                return `<tr><td>${esc(r.symbol)}</td><td>${r.score.toFixed(1)}</td><td><details><summary>${r.articles.length} article(s)</summary><ul>${articles}</ul></details></td></tr>`;
+            }).join("") || '<tr><td colspan="3">Scores appear when a position opens.</td></tr>';
+            researchKey = key;
+        }
+    } catch (error) {
+        if (mode === dailyMode) $("daily-note").textContent = "Could not update Daily Trader. " + error.message;
+    } finally {
+        dailyBusy = false;
+        if (mode !== dailyMode) loadDaily();
+    }
+}
+
+let liveAccount = null;
+let liveToken = null;
+let liveBusy = false;
+
+async function liveAction(action) {
+    if (liveBusy) return;
+    liveBusy = true;
+    const note = $("lt-live-note");
+    const token = liveToken;
+    const phrase = $("lt-confirm-phrase").value;
+    liveToken = null;
+    $("lt-confirm-form").hidden = true;
+    $("lt-confirm-phrase").value = "";
+    const buttons = [...$("lt-live").querySelectorAll("button")];
+    buttons.forEach(button => button.disabled = true);
+    note.textContent = "Checking long-term Production…";
+    try {
+        const path = "/api/longterm/production/";
+        let status = "";
+        let data;
+        if (action === "preview" || action === "rotation") {
+            const p = await call(path + action, action === "rotation" ? {} : {symbol:$("lt-order-symbol").value});
+            liveToken = p.token;
+            $("lt-confirm-details").textContent = p.account + " · " + p.action + " " + p.quantity + " " + p.symbol +
+                " at a " + money(p.price) + " day limit · " + money(p.notional) + " notional · " + money(p.fees) +
+                " estimated fees · Model close " + p.signal_date + " · " + p.regime + " allocation";
+            $("lt-confirm-form").hidden = false;
+            note.textContent = "Broker dry run passed. Preview expires in two minutes.";
+            return;
+        }
+        if (action === "submit") {
+            const result = await call(path + action, {token, phrase});
+            status = result.status;
+            data = await call(path + "state");
+        } else if (action === "allocation") {
+            data = await call(path + action, {account:liveAccount, percent:Number($("lt-cap").value)});
+            status = "Allocation saved.";
+        } else {
+            data = await call(path + action, action === "connect" ? {} : undefined);
+        }
+        liveAccount = data.account;
+        $("lt-live-connected").hidden = !liveAccount;
+        $("lt-connect").hidden = Boolean(liveAccount);
+        if (liveAccount) {
+            $("lt-live-account").textContent = "Tastytrade Production · " + liveAccount;
+            $("lt-cap").value = data.allocation_pct;
+            $("lt-live-metrics").innerHTML = metric("Long-term budget",money(data.budget),data.allocation_pct+"% allocation") +
+                metric("Long-term cash",money(data.cash)) + metric("Long-term holdings value",money(data.invested)) +
+                metric("Working buy reserves",money(data.reserved)) + metric("Available to buy",money(data.available)) +
+                metric("Intraday capital",money(data.intraday_budget));
+            $("lt-live-holdings").innerHTML = table("Long-term broker holdings",
+                Object.entries(data.holdings).map(([Symbol,Shares])=>({Symbol,Shares}))) +
+                table("Pending strategy orders",data.pending);
+            if (data.blocked) status += " Waiting for broker marks, positions or pending orders to reconcile.";
+        }
+        note.textContent = status;
+    } catch (error) {
+        note.textContent = error.message;
+    } finally {
+        liveBusy = false;
+        buttons.forEach(button => button.disabled = false);
+    }
+}
+
+for (const [id, action] of [["lt-cap-form","allocation"],["lt-order-form","preview"],["lt-confirm-form","submit"]]) {
+    $(id).addEventListener("submit", event => {
+        event.preventDefault();
+        liveAction(action);
+    });
+}
+$("lt-order-symbol").addEventListener("input", () => {
+    liveToken = null;
+    $("lt-confirm-form").hidden = true;
+});
+
+let longTermData = null;
+let longTermLoading = false;
+let longTermPage = "ranks";
+let longTermAccountBusy = false;
+
+function longTermView(name) {
+    longTermPage = name;
+    for (const view of ["ranks", "paper", "live", "replay"]) {
+        $("lt-" + view).hidden = view !== name;
+        $("lt-nav-" + view).setAttribute("aria-pressed", String(view === name));
+    }
+    if (name === "paper") loadLongTermAccount();
+    if (name === "live") liveAction("state");
+    if (name === "replay") resizeLongTermChart();
+}
+
+function resizeLongTermChart() {
+    const chart = $("lt-chart");
+    if (activeTab === "longterm" && longTermPage === "replay" && chart.data && window.Plotly)
+        requestAnimationFrame(() => Plotly.Plots.resize(chart));
+}
+
+const ltNumber = v => v == null ? "—" : v.toFixed(1);
+const ltPercent = v => v == null ? "—" : (v * 100).toFixed(2) + "%";
+const ltMoney = (v, currency) => new Intl.NumberFormat(undefined, {style:"currency", currency}).format(v);
+
+async function loadLongTerm(asOf) {
+    if (longTermLoading) return;
+    longTermLoading = true;
+    const first = !longTermData;
+    const button = $("lt-rank-form").querySelector("button");
+    button.disabled = true;
+    $("lt-load-error").hidden = true;
+    $("lt-loading").hidden = !first;
+    $("lt-rank-note").textContent = "Loading rankings…";
+    try {
+        const d = await call("/api/longterm/rankings" + (asOf ? "?as_of=" + encodeURIComponent(asOf) : ""));
+        $("lt-source").textContent = d.dataset.name + " · Data through " + d.last;
+        $("lt-nav-live").hidden = !d.can_run;
+        $("lt-symbol-options").replaceChildren(new Option(d.bond_symbol, d.bond_symbol), ...d.ratings.map(r => new Option(r.symbol, r.symbol)));
+        for (const id of ["lt-as-of", "lt-paper-start", "lt-through", "lt-start", "lt-end"]) {
+            const input = $(id);
+            input.min = d.first;
+            input.max = id === "lt-end" ? d.backtest_end : d.last;
+            if (first) input.value = ["lt-paper-start", "lt-start"].includes(id) ? d.default_start : input.max;
+        }
+        $("lt-as-of").value = d.as_of;
+        const rows = d.ratings.map(r => ({
+            Symbol:r.symbol, Company:r.name, Score:ltNumber(r.total), Signal:r.signal.replaceAll("_"," "),
+            Trend:ltNumber(r.trend), "Daily HalfTrend":r.halftrend_signal ?? "—",
+            "Reversal date":r.halftrend_on ?? "—", Fundamentals:ltNumber(r.fundamentals), Macro:ltNumber(r.macro),
+            News:ltNumber(r.news), Leadership:ltNumber(r.leadership), Sector:r.sector,
+            "Rating detail":r.status
+        }));
+        $("lt-rank-table").innerHTML = table("Company rankings", rows);
+        $("lt-rank-note").textContent = rows.length + " companies · Closing scores for " + d.as_of + " · Scale 0–100";
+        $("lt-rank-note").textContent += d.defensive
+            ? " · Defensive allocation: exit long-term stocks. " + (d.bond_quoted ? "Target " + Math.round(100*d.bond_weight) + "% " + d.bond_symbol + "." : "Hold cash until a bond quote is available.")
+            : " · Equity allocation active.";
+        $("lt-replay-form").hidden = !d.can_run;
+        if (!d.can_run) $("lt-replay-note").textContent = "Run a backtest on the StockTrader host.";
+        $("lt-workspace").hidden = false;
+        longTermData = d;
+    } catch (error) {
+        if (first) {
+            $("lt-load-message").textContent = error.message;
+            $("lt-load-error").hidden = false;
+        } else {
+            $("lt-rank-note").textContent = "Update failed. Displaying " + longTermData.as_of + ". " + error.message;
+        }
+    } finally {
+        $("lt-loading").hidden = true;
+        longTermLoading = false;
+        button.disabled = false;
+    }
+}
+
+function displayLongTermAccount({account, journal}) {
+    const existing = Boolean(account);
+    $("lt-paper-start-field").hidden = existing;
+    $("lt-paper-start").disabled = existing;
+    $("lt-advance").textContent = existing ? "Advance paper portfolio" : "Create paper portfolio";
+    $("lt-through").min = existing ? account.date : longTermData.first;
+    $("lt-paper-form").hidden = !longTermData.can_run;
+    if (!existing) {
+        $("lt-account").innerHTML = '<p class="notice">A paper portfolio has not been created yet.</p>';
+        $("lt-holdings").replaceChildren();
+        return;
+    }
+    const cash = v => ltMoney(v, account.currency);
+    $("lt-account").innerHTML = '<div class="metrics">' +
+        metric("Paper equity", cash(account.equity), account.dataset) + metric("Cash", cash(account.cash)) +
+        metric("Holdings", account.holdings) + metric("Last session", account.date) + '</div>';
+    const positions = Object.entries(account.positions).map(([symbol,p]) =>
+        ({Symbol:symbol, Shares:p.shares, "Average cost":cash(p.average_cost), Opened:p.opened_on}));
+    const fills = journal.map(t => ({
+        Date:t.date, Symbol:t.symbol, Action:t.action, Shares:t.quantity, Fill:cash(t.fill_price),
+        Fee:cash(t.fee), "Realized P&L":cash(t.realized_pnl), "Signal date":t.signal_date, Reason:t.reason
+    }));
+    $("lt-holdings").innerHTML = table("Paper holdings", positions) + table("Recent paper trades", fills);
+}
+
+async function loadLongTermAccount(advance = false) {
+    if (longTermAccountBusy) return;
+    longTermAccountBusy = true;
+    const note = $("lt-paper-note");
+    const button = $("lt-advance");
+    button.disabled = $("lt-reload-paper").disabled = true;
+    note.textContent = advance ? "Simulating paper sessions…" : "Loading paper portfolio…";
+    let message = "";
+    try {
+        if (advance) {
+            const dates = {through:$("lt-through").value};
+            if (!$("lt-paper-start").disabled) dates.start = $("lt-paper-start").value;
+            const run = await call("/api/longterm/paper", dates);
+            message = run.sessions_added + " sessions added · " + run.fills_added + " simulated fills.";
+        }
+        const data = await call("/api/longterm/portfolio");
+        displayLongTermAccount(data);
+        note.textContent = longTermData.can_run ? message : "View-only access. Advance the paper account on the StockTrader host.";
+    } catch (error) {
+        note.textContent = (message ? message + " " : "") + error.message;
+    } finally {
+        button.disabled = $("lt-reload-paper").disabled = false;
+        longTermAccountBusy = false;
+    }
+}
+
+async function runLongTermBacktest() {
+    const button = $("lt-replay-form").querySelector("button");
+    if (button.disabled) return;
+    button.disabled = true;
+    $("lt-replay-results").replaceChildren();
+    $("lt-chart-section").hidden = true;
+    const note = $("lt-replay-note");
+    note.textContent = "Replaying historical sessions…";
+    try {
+        const data = await call("/api/longterm/backtest", {start:$("lt-start").value, end:$("lt-end").value});
+        const {report, curve} = data;
+        const cash = v => ltMoney(v, report.dataset.currency);
+        const entries = [["Strategy", report.strategy], ...Object.entries(report.benchmarks)];
+        const results = entries.map(([name, s]) => ({
+            Series:name, Return:ltPercent(s.total_return), CAGR:ltPercent(s.cagr),
+            "Max drawdown":ltPercent(s.max_drawdown), Volatility:ltPercent(s.annual_volatility),
+            Sharpe:ltNumber(s.sharpe), Sortino:ltNumber(s.sortino)
+        }));
+        note.textContent = report.dataset.name + " · " + report.start + " to " + report.end + " · " + report.sessions + " sessions";
+        if (report.requested_end > report.end)
+            note.textContent += " · Requested through " + report.requested_end + "; last available session " + report.end;
+        $("lt-replay-results").innerHTML = '<div class="metrics">' +
+            metric("Ending equity", cash(report.ending_equity), "Started at " + cash(report.starting_equity)) +
+            metric("Strategy return", ltPercent(report.strategy.total_return)) +
+            metric("Simulated fills", report.fills) +
+            metric("Fees and slippage", cash(report.fees + report.slippage_cost)) + '</div>' +
+            table("Benchmark comparison", results);
+        $("lt-chart-section").hidden = false;
+        const x = curve.map(p => p.date);
+        const traces = [["Strategy", "equity"], [data.benchmark, "benchmark"], [data.comparison, "comparison"]]
+            .map(([name, key]) => ({name, x, y:curve.map(p => report.starting_equity * (p[key] / curve[0][key])),
+                                   type:"scatter", mode:"lines"}));
+        $("lt-chart-message").hidden = true;
+        await updatePlot($("lt-chart"), traces, {
+            uirevision:report.start + "/" + report.end, margin:{t:12, b:48, l:68, r:18},
+            legend:{orientation:"h"}, yaxis:{title:report.dataset.currency}, hovermode:"x unified"
+        }, {responsive:true, displaylogo:false});
+    } catch (error) {
+        note.textContent = error.message;
+    } finally {
+        button.disabled = false;
+    }
+}
+
+$("lt-rank-form").addEventListener("submit", event => {
+    event.preventDefault();
+    loadLongTerm($("lt-as-of").value);
+});
+$("lt-paper-form").addEventListener("submit", event => {
+    event.preventDefault();
+    loadLongTermAccount(true);
+});
+$("lt-replay-form").addEventListener("submit", event => {
+    event.preventDefault();
+    runLongTermBacktest();
+});
 
 async function action(name) {
     try {
@@ -655,20 +1193,62 @@ async function setVirtualEquity() {
     }
 }
 
-async function closeAllPositions(){
+let closeBusy = false;
+let closeTarget = null;
+function dismissPositionMenu() {
+    $("position-menu").hidden = true;
+    closeTarget = null;
+}
+function showPositionMenu(event, row) {
+    event.preventDefault();
+    if (closeBusy || state?.access_mode === "view-only") return;
+    closeTarget = {symbol:row.dataset.position, environment:state.environment, account:state.account_number};
+    const menu = $("position-menu");
+    $("position-close").textContent = "Close " + closeTarget.symbol + " position";
+    menu.hidden = false;
+    const box = row.getBoundingClientRect();
+    menu.style.left = Math.max(0, Math.min(event.clientX || box.left, innerWidth - menu.offsetWidth)) + "px";
+    menu.style.top = Math.max(0, Math.min(event.clientY || box.bottom, innerHeight - menu.offsetHeight)) + "px";
+    $("position-close").focus();
+}
+document.addEventListener("contextmenu", e => {
+    const row = e.target.closest("tr[data-position]");
+    if (row) showPositionMenu(e,row);
+    else dismissPositionMenu();
+});
+document.addEventListener("keydown", e => {
+    if (e.key === "Escape") dismissPositionMenu();
+    const row = e.target.closest("tr[data-position]");
+    if (row && (e.key === "ContextMenu" || (e.shiftKey && e.key === "F10"))) showPositionMenu(e,row);
+});
+document.addEventListener("pointerdown", e => {
+    if (!e.target.closest("#position-menu")) dismissPositionMenu();
+});
+$("position-close").addEventListener("click", () => {
+    const target = closeTarget;
+    dismissPositionMenu();
+    if (target) closePositions(target);
+});
+async function closePositions(target = {environment:state.environment, account:state.account_number}) {
+    if (closeBusy) return;
+    const live = target.environment === "Production";
+    if (live && !confirm("Submit live orders to close " + (target.symbol || "all intraday equity positions")
+                        + " in production account " + target.account + "?")) return;
+    closeBusy = true;
     try {
-        const result = await call("/api/controls", {
-            settings: settings(),
-            action: "close_all_positions"
+        const data = await call("/api/controls", {
+            action: target.symbol ? "close_position" : "close_all_positions",
+            symbol:target.symbol, target_environment:target.environment, target_account:target.account,
+            production_ack:live
         });
-
-        if (result.snapshot) render(result.snapshot);
+        render(data.snapshot);
+        alert(data.result.join("\n"));
     } catch(e) {
         alert(e.message);
-    }
+    } finally { closeBusy = false; }
 }
 
-function table(title, rows) {
+function table(title, rows, positions=false) {
     let html = `<h3 class="section">${esc(title)}</h3>`;
 
     if (!rows || !rows.length)
@@ -685,7 +1265,7 @@ function table(title, rows) {
     html += `</tr></thead><tbody>`;
 
     html += rows.map(row =>
-        `<tr>${keys.map(k =>
+        `<tr${positions && (!row.instrument_type || row.instrument_type === "Equity") ? ` tabindex="0" data-position="${esc(row.symbol)}"` : ""}>${keys.map(k =>
             `<td>${esc(
                 typeof row[k] === "object" && row[k] !== null
                     ? JSON.stringify(row[k]) : row[k]
@@ -696,179 +1276,166 @@ function table(title, rows) {
     return html + `</tbody></table></div>`;
 }
 
-function lineChart(id, title, rows) {
-    if (!Array.isArray(rows) || !rows.length) {
-        return `<h3 class="section">${esc(title)}</h3>
-                <p class="caption">No history recorded yet.</p>`;
+function minMaxDownsample(data, limit) {
+    if (data.length <= limit) return data;
+
+    const bucketCount = Math.max(1, Math.floor(limit / 2));
+    const bucketSize = data.length / bucketCount;
+    const sampled = [];
+
+    for (let bucketIndex = 0; bucketIndex < bucketCount; bucketIndex++) {
+        const from = Math.floor(bucketIndex * bucketSize);
+        const to = Math.min(
+            data.length,
+            Math.floor((bucketIndex + 1) * bucketSize)
+        );
+
+        if (to <= from) continue;
+
+        let minPoint = data[from];
+        let maxPoint = data[from];
+
+        for (let i = from + 1; i < to; i++) {
+            const value = Number(data[i].value);
+            if (value < Number(minPoint.value)) minPoint = data[i];
+            if (value > Number(maxPoint.value)) maxPoint = data[i];
+        }
+
+        // Emit extrema in their original chronological order.
+        if (minPoint === maxPoint) {
+            sampled.push(minPoint);
+        } else if (
+            String(minPoint.time) <= String(maxPoint.time)
+        ) {
+            sampled.push(minPoint, maxPoint);
+        } else {
+            sampled.push(maxPoint, minPoint);
+        }
     }
 
-    const startDate = $("equity-start")?.value || "";
+    return sampled;
+}
 
-    // The chart element is created by render() after this function returns.
-    // Resolve it inside setTimeout, after dashboard.innerHTML has been updated.
-    setTimeout(() => {
-        try {
-            const el = $(id);
+const plotUpdates = new WeakMap();
 
-            if (!el) {
-                console.error("Chart element not found:", id);
-                return;
-            }
-
-            if (!window.Plotly) {
-                console.error("Plotly.js has not loaded.");
-                el.innerHTML = '<div class="notice error">Chart library failed to load. Check your internet connection or Plotly CDN access.</div>';
-                return;
-            }
-
-            // Filter without modifying the source rows.
-            const filtered = startDate
-                ? rows.filter(point =>
-                    point.time != null &&
-                    String(point.time).slice(0, 10) >= startDate
-                )
-                : rows;
-
-            // Validate expected equity-history fields.
-            const valid = filtered.filter(point =>
-                point &&
-                point.time != null &&
-                point.value != null &&
-                Number.isFinite(Number(point.value))
-            );
-
-            if (!valid.length) {
-                Plotly.react(el, [], {
-                    title: title + " — no valid data",
-                    paper_bgcolor: "#fff",
-                    plot_bgcolor: "#fff",
-                    font: { color: "#172033" }
-                });
-                return;
-            }
-
-            // Sort chronologically only when needed.
-            const sorted = valid.slice().sort((a, b) =>
-                String(a.time).localeCompare(String(b.time))
-            );
-
-            // Keep the complete history in the application/backend, but limit
-            // browser rendering to a screen-sized sample.
-            const maxPoints = Math.max(
-                2000,
-                Math.min(15000, Math.floor((el.clientWidth || 800) * 10))
-            );
-
-            function minMaxDownsample(data, limit) {
-                if (data.length <= limit) return data;
-
-                const bucketCount = Math.max(1, Math.floor(limit / 2));
-                const bucketSize = data.length / bucketCount;
-                const sampled = [];
-
-                for (let bucketIndex = 0; bucketIndex < bucketCount; bucketIndex++) {
-                    const from = Math.floor(bucketIndex * bucketSize);
-                    const to = Math.min(
-                        data.length,
-                        Math.floor((bucketIndex + 1) * bucketSize)
-                    );
-
-                    if (to <= from) continue;
-
-                    let minPoint = data[from];
-                    let maxPoint = data[from];
-
-                    for (let i = from + 1; i < to; i++) {
-                        const value = Number(data[i].value);
-                        if (value < Number(minPoint.value)) minPoint = data[i];
-                        if (value > Number(maxPoint.value)) maxPoint = data[i];
-                    }
-
-                    // Emit extrema in their original chronological order.
-                    if (minPoint === maxPoint) {
-                        sampled.push(minPoint);
-                    } else if (
-                        String(minPoint.time) <= String(maxPoint.time)
-                    ) {
-                        sampled.push(minPoint, maxPoint);
-                    } else {
-                        sampled.push(maxPoint, minPoint);
-                    }
+async function updatePlot(el, data, layout, config) {
+    const message = $(el.id + "-message");
+    if (!window.Plotly) {
+        message.textContent = "The chart library could not load.";
+        message.hidden = false;
+        return;
+    }
+    let update = plotUpdates.get(el);
+    if (!update) {
+        update = {key: null, busy: false, next: null, gesture: null};
+        plotUpdates.set(el, update);
+        el.addEventListener("pointerdown", () => {
+            if (update.gesture) return;
+            update.gesture = new Promise(resolve => {
+                const listeners = new AbortController();
+                const release = () => {
+                    listeners.abort();
+                    update.gesture = null;
+                    resolve();
+                };
+                for (const event of ["pointerup", "pointercancel", "blur"]) {
+                    window.addEventListener(event, release, {capture: true, signal: listeners.signal});
                 }
-
-                return sampled;
-            }
-
-            const displayData = minMaxDownsample(sorted, maxPoints);
-
-            console.log(
-                `${title}: ${rows.length} source, ${valid.length} valid, ` +
-                `${displayData.length} rendered`
-            );
-
-            Plotly.react(el, [{
-                x: displayData.map(point => point.time),
-                y: displayData.map(point => Number(point.value)),
-                type: "scattergl",
-                mode: "lines",
-                name: title,
-                line: { color: "#2563eb", width: 1.5 },
-                connectgaps: false,
-                hovertemplate:
-                    "%{x}<br>$%{y:,.2f}<extra></extra>"
-            }], {
-                title,
-                paper_bgcolor: "#fff",
-                plot_bgcolor: "#fff",
-                font: { color: "#172033" },
-                margin: { t: 45, l: 65, r: 20, b: 45 },
-                xaxis: {
-                    type: "date",
-                    gridcolor: "#e2e8f0",
-                    rangeslider: { visible: false }
-                },
-                yaxis: {
-                    gridcolor: "#e2e8f0",
-                    tickprefix: "$",
-                    separatethousands: true,
-                    automargin: true
-                },
-                hovermode: "x unified"
-            }, {
-                responsive: true,
-                displaylogo: false,
-                scrollZoom: true
-            }).catch(error => {
-                console.error("Plotly rendering error:", error);
-                el.innerHTML =
-                    '<div class="notice error">Chart rendering failed: ' +
-                    esc(error.message || error) + '</div>';
             });
-
-        } catch (error) {
-            console.error("Chart initialization error:", error);
-            const chart = $(id);
-            if (chart) {
-                chart.innerHTML =
-                    '<div class="notice error">Chart initialization failed: ' +
-                    esc(error.message || error) + '</div>';
+        }, true);
+    }
+    const key = JSON.stringify([layout.uirevision, data]);
+    if (update.key === key) return;
+    update.key = key;
+    update.next = {data, layout, config, key};
+    if (update.busy) return;
+    update.busy = true;
+    try {
+        while (update.next) {
+            if (update.gesture) await update.gesture;
+            const next = update.next;
+            update.next = null;
+            try {
+                await Plotly.react(el, next.data, next.layout, next.config);
+            } catch (error) {
+                if (update.key === next.key) {
+                    update.key = null;
+                    message.textContent = "Chart update failed: " + error.message;
+                    message.hidden = false;
+                }
             }
         }
-    }, 0);
+    } finally {
+        update.busy = false;
+    }
+}
 
-    return `<h3 class="section">${esc(title)}</h3>
-            <div id="${esc(id)}" class="chart"></div>`;
+function drawEquity(title, rows) {
+    const el = $("equity-chart");
+    const message = $("equity-chart-message");
+    const startDate = $("equity-start")?.value || "";
+    $("equity-title").textContent = title;
+    $("equity-section").hidden = false;
+    plotEquity(el, message, title, rows, startDate, JSON.stringify([state.environment, state.account_number, startDate]));
+}
+
+function plotEquity(el, message, title, rows, startDate, revision) {
+    const valid = rows.filter(point => point && point.time != null && point.value != null
+        && Number.isFinite(Number(point.value))
+        && (!startDate || String(point.time).slice(0, 10) >= startDate));
+    el.hidden = !valid.length;
+    message.hidden = Boolean(valid.length);
+    if (!valid.length) {
+        message.textContent = rows.length ? "No equity history in this date range." : "No history recorded yet.";
+        return;
+    }
+    valid.sort((a, b) => String(a.time).localeCompare(String(b.time)));
+    const maxPoints = Math.max(2000, Math.min(15000, Math.floor((el.clientWidth || 800) * 10)));
+    const displayData = minMaxDownsample(valid, maxPoints);
+    updatePlot(el, [{
+        x: displayData.map(point => point.time),
+        y: displayData.map(point => Number(point.value)),
+        type: "scatter",
+        mode: displayData.length === 1 ? "markers" : "lines",
+        name: title,
+        line: { color: "#2563eb", width: 1.5 },
+        connectgaps: false,
+        hovertemplate:
+            "%{x}<br>$%{y:,.2f}<extra></extra>"
+    }], {
+        title,
+        uirevision: revision,
+        paper_bgcolor: "#fff",
+        plot_bgcolor: "#fff",
+        font: { color: "#172033" },
+        margin: { t: 45, l: 65, r: 20, b: 45 },
+        xaxis: {
+            type: "date",
+            gridcolor: "#e2e8f0",
+            rangeslider: { visible: false }
+        },
+        yaxis: {
+            gridcolor: "#e2e8f0",
+            tickprefix: "$",
+            separatethousands: true,
+            automargin: true
+        },
+        hovermode: "x unified"
+    }, {
+        responsive: true,
+        displaylogo: false,
+        scrollZoom: true
+    });
 }
 
 function drawStock(symbol) {
     const bars = state?.bars?.[symbol];
     const el = $("stock-chart");
 
-    if (!bars || !el || !window.Plotly) return;
+    if (!bars || !el) return;
+    $("stock-chart-message").hidden = true;
 
-    lastChartSymbol = symbol;
-
-    Plotly.react(el, [
+    updatePlot(el, [
         {
             x:bars.time,
             open:bars.open,
@@ -893,8 +1460,9 @@ function drawStock(symbol) {
             mode:"markers",
             name:"SELL",
             marker:{color:"#dc2626",symbol:"triangle-down",size:10}
-        }
+        },
     ], {
+        uirevision:JSON.stringify([state.environment, symbol, state.interval, state.period]),
         title:symbol + " · HalfTrend",
         paper_bgcolor:"#fff",
         plot_bgcolor:"#fff",
@@ -909,6 +1477,8 @@ function drawStock(symbol) {
 }
 
 function render(d) {
+    if (closeTarget && (d.environment !== closeTarget.environment || d.account_number !== closeTarget.account ||
+        !(d.positions || []).some(p => p.symbol === closeTarget.symbol))) dismissPositionMenu();
     state = d;
 
     document.body.classList.toggle(
@@ -920,11 +1490,14 @@ function render(d) {
         (d.automation ? "Production AUTOMATION ON" : "Production Automation off") +
         " · " + (d.refreshed_at || "");
 
-    let html = "";
+    let html = d.access_mode === "view-only"
+        ? '<div class="notice">Network view-only access. Trading controls and sentiment runs are available on the StockTrader host.</div>'
+        : "";
+    let activity = "";
     const feed = d.market_data;
     if (feed) {
-        html += `<div class="notice">Finnhub ${feed.connected ? "connected" : "offline"} ·
-            ${esc(d.interval)} candles · Trades received for ${feed.seen} of ${feed.requested} symbols
+        html += `<div class="notice">Finnhub quotes ${feed.connected ? "connected" : "offline"} ·
+            ${esc(feed.candle_provider || "Finnhub")} ${esc(d.interval)} candles · Trades received for ${feed.seen} of ${feed.requested} symbols
             ${feed.waiting.length ? `<details><summary>Awaiting trades</summary>${esc(feed.waiting.join(", "))}</details>` : ""}
             ${feed.local_minute_history ? "<div>Finnhub declined historical downloads. Minute charts use saved candles and fill in as live trades arrive.</div>" : ""}
         </div>`;
@@ -937,6 +1510,10 @@ function render(d) {
     if (d.last_error)
         html += `<div class="notice error">${esc(d.last_error)}</div>`;
 
+    const canClose = d.access_mode !== "view-only" && (d.environment === "Sandbox" || d.connected);
+    const closeButton = d.access_mode === "view-only" ? "" :
+        `<button type="button" class="btn btn-secondary" onclick="closePositions()"
+            ${canClose && d.positions?.length ? "" : "disabled"}>Close All Positions</button>`;
     if (d.environment === "Sandbox") {
         const s = d.simulator || {};
 
@@ -959,19 +1536,9 @@ function render(d) {
             </div>
         `;
 
-        html += `
-            <div class="close_button">
-            <button class="btn btn-secondary"
-                onclick="closeAllPositions()">Close All Positions</button>
-            </div>
-        `;
-
-        html += table("Simulator positions",d.positions || []);
-        html += lineChart("equity-chart","Sandbox equity over time",
-                          s.equity || []);
-
-        html += table("Daily simulated realized profit",s.daily || []);
-        html += table("Recent simulator trade log",s.trades || []);
+        html += closeButton + table("Simulator positions",d.positions || [],canClose);
+        activity += table("Daily simulated realized profit",s.daily || []);
+        activity += table("Recent simulator trade log",s.trades || []);
 
     } else {
         if (!d.connected)
@@ -983,7 +1550,7 @@ function render(d) {
             <div class="heading">
                 <div>
                     <h1>Production account</h1>
-                    <div class="subtitle">Live portfolio monitoring</div>
+                    <div class="subtitle">${d.longterm_allocation_pct != null ? "Intraday funds · Long-term allocation " + esc(d.longterm_allocation_pct) + "%" : "Live portfolio monitoring"}</div>
                 </div>
             </div>
             <div class="metrics">
@@ -999,60 +1566,43 @@ function render(d) {
             </div>
         `;
 
-        html += table("Current holdings",d.positions || []);
-        html += lineChart("equity-chart","Production equity over time",
-                          d.equity || []);
-        html += table("Signal and order activity",d.events || []);
+        html += closeButton + table("Current holdings",d.positions || [],canClose);
+        activity += table("Signal and order activity",d.events || []);
     }
 
-    html += table("Latest HalfTrend signals",d.signals || []);
+    $("portfolio-summary").innerHTML = html;
+    const signalRows = (d.signals || []).map(row => ({
+        ...row,
+        latest_signal: row.latest_signal ?? "—", latest_signal_time: row.latest_signal_time ?? "—",
+        aligned_intervals: (row.aligned_intervals || []).join(", ") || "—"
+    }));
+    $("dashboard-activity").innerHTML = activity + table("Latest HalfTrend signals", signalRows);
+    const sandbox = d.environment === "Sandbox";
+    drawEquity(sandbox ? "Sandbox equity over time" : "Production equity over time",
+               (sandbox ? d.simulator?.equity : d.equity) || []);
 
     const symbols = Object.keys(d.bars || {});
-
-    if (symbols.length) {
-        html += `
-            <h3 class="section">Technical analysis</h3>
-            <div class="field">
-                <label>Chart symbol</label>
-                <select id="chart-symbol">
-                    ${symbols.map(s =>
-                        `<option value="${esc(s)}">${esc(s)}</option>`
-                    ).join("")}
-                </select>
-            </div>
-            <div id="stock-chart" class="chart"></div>
-        `;
-    }
-
-    $("dashboard").innerHTML = html;
-
-    if (d.access_mode === "view-only") {
-        $("dashboard").insertAdjacentHTML("afterbegin",
-            `<div class="notice">
-                Network view-only access. Trading controls and sentiment
-                runs are available on the StockTrader host.
-            </div>`);
-    }
-
     const selector = $("chart-symbol");
-
-    if (selector) {
-        if (lastChartSymbol && symbols.includes(lastChartSymbol))
-            selector.value = lastChartSymbol;
-
-        selector.onchange = () => drawStock(selector.value);
-        drawStock(selector.value);
+    $("stock-section").hidden = !symbols.length;
+    if (!symbols.length) return;
+    if (selector.options.length !== symbols.length ||
+        symbols.some((symbol, i) => selector.options[i].value !== symbol)) {
+        const selected = symbols.includes(preferredChartSymbol) ? preferredChartSymbol : selector.value;
+        selector.replaceChildren(...symbols.map(symbol => new Option(symbol, symbol)));
+        if (symbols.includes(selected)) selector.value = selected;
     }
+    drawStock(selector.value);
 }
 
 async function refresh() {
     if (refreshing || document.hidden || activeTab !== "dash") return;
 
     refreshing = true;
+    const previous = state;
 
     try {
         const data = await call("/api/state");
-        render(data);
+        if (state === previous) render(data);
     } catch(e) {
         $("status").textContent = "Refresh failed · " + e.message;
     } finally {
@@ -1251,6 +1801,10 @@ function restoreSettings() {
 
 async function init() {
     buildControls();
+    $("chart-symbol").addEventListener("change", event => {
+        preferredChartSymbol = event.target.value;
+        drawStock(preferredChartSymbol);
+    });
 
     $("controls").insertAdjacentHTML("beforeend",`
         <div class="field">
@@ -1316,6 +1870,7 @@ document.addEventListener("visibilitychange",() => {
 
 // Poll the cached snapshot at the shortest candle interval.
 setInterval(() => {
+    if (!document.hidden && activeTab === "daily") loadDaily();
     if (!document.hidden && activeTab === "dash")
         refresh();
 },5000);

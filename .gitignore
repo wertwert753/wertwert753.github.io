@@ -1,6 +1,9 @@
 .venv/
+.vscode/
 dist/
 build/
 __pycache__/
 *.env
 stocktrader-positions.log
+trading_dashboard.broker-lock.sqlite3
+daily_news_paper.sqlite3*

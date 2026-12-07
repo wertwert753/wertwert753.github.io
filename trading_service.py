@@ -11,10 +11,12 @@ from zoneinfo import ZoneInfo
 import pandas as pd
 
 from market_data import FinnhubFeed, INTERVAL_SECONDS
+from capital_book import CapitalBook, symbols as order_symbols, body as order_body, amount
 from observed_universe import load_observed_symbols, save_observed_symbols
 from position_log import PositionLog, record_position
 from sentiment_store import load_sentiment_snapshot, sentiment_priority
 from strategy import crossover_signals, get_last_signal
+from market_data import most_active_penny_stocks, most_active_stocks
 from tastytrade_client_orders import PRODUCTION_URL, SANDBOX_URL, TastytradeAPIError, TastytradeClient
 
 PT, ET = ZoneInfo("America/Los_Angeles"), ZoneInfo("America/New_York")
@@ -23,7 +25,8 @@ TERMINAL_ORDER_STATES = {"filled", "cancelled", "canceled", "rejected", "expired
 
 
 def lookback_days(period):
-    return pd.Timedelta(period) / pd.Timedelta(days=1)
+    units_per_day = {"m": 1440, "h": 24, "d": 1}
+    return int(period[:-1]) / units_per_day[period[-1]]
 
 
 def number(obj, *keys, default=0.0):
@@ -53,9 +56,46 @@ def is_current_entry_signal(signal_time, now_et):
     return stamp.date() == now_et.date() and stamp <= now_et
 
 
+def reversal_priority(row):
+    return (row.get("priority", 0), row.get("sentiment_priority", 0),
+            (row.get("sentiment") or {}).get("confidence", 0))
+
+
+def rank_reversals(feed, signals, cfg, now):
+    interval = cfg["interval"]
+    active = {}
+    for symbol, row in signals.items():
+        aligned = [interval] if row["signal"] in ("BUY", "SELL") else []
+        row["priority"] = len(aligned)
+        row["aligned_intervals"] = aligned
+        if aligned:
+            active[symbol] = row
+    if not active:
+        return
+    intervals = sorted(INTERVAL_SECONDS, key=INTERVAL_SECONDS.get)
+    start = intervals.index(interval) + 1
+    for larger in intervals[start:start + 3]:
+        seconds = INTERVAL_SECONDS[larger]
+        for symbol, frame in feed.frames(active, seconds, 7, now.timestamp()).items():
+            index = frame.index if frame.index.tz is not None else frame.index.tz_localize(ET)
+            completed = frame.loc[index + pd.Timedelta(seconds=seconds) <= now]
+            if len(completed) < max(10, int(cfg["amplitude"]) + 1):
+                continue
+            result = crossover_signals(completed, amplitude=int(cfg["amplitude"]),
+                                       channel_deviation=float(cfg["channel_deviation"]))
+            side, loc = get_last_signal(result)
+            row = active[symbol]
+            if side == row["signal"] and is_current_entry_signal(str(result.index[loc]), now):
+                row["aligned_intervals"].append(larger)
+                row["priority"] += 1
+
+
 class TradingService:
     def __init__(self, db_path: Path):
         self.db_path = Path(db_path)
+        self.capital = CapitalBook(self.db_path)
+        self.longterm_client = None
+        self.longterm_account = ""
         self.lock = threading.RLock()
         self.client = None
         self.environment = "Sandbox"
@@ -70,7 +110,7 @@ class TradingService:
             "sim_allocation_pct": 20, "allocation_pct": 5,
             "max_portfolio_pct": 50, "max_order_notional": 100.0,
             "max_gap_pct": 0.5, "daily_loss_pct": 2.0,
-            "symbols": [], "periods": {"5s": ["1m", "5m", "15m", "7d"],
+            "symbols": [], "periods": {"1s": ["1m", "5m", "7d"], "5s": ["1m", "5m", "15m", "7d"],
                        "15s": ["5m", "15m", "30m", "1h", "7d"], "1m": ["7d"], "5m": ["5d", "30d", "60d"],
                        "15m": ["5d", "30d", "60d"], "30m": ["5d", "30d", "60d"],
                        "60m": ["5d", "30d", "60d"]},
@@ -80,11 +120,11 @@ class TradingService:
                          "updated_at": None, "warnings": [], "connected": False,
                          "automation": False}
         self.last_opening_scan_day = None
-        self.finished = True # close all positions button spam safety flag
         self.init_db()
         self.feed = FinnhubFeed(self.db_path)
+        markers = most_active_stocks
         self.default_watchlist = self._load_watchlist(
-            "default", load_observed_symbols(self.db_path) or ["NVDA", "AAPL", "MSFT"])
+            "default", load_observed_symbols(self.db_path) or markers)
         self.settings["symbols"] = self._load_watchlist("watchlist", self.default_watchlist)
         self.production_holdings = self._load_symbols("production_holdings")
         self.observed_symbols = None
@@ -204,6 +244,16 @@ class TradingService:
                 self.settings["environment"] = "Sandbox"
                 self.auto_enabled = False
             return {"account_number": "", "accounts": [], "mode": "local simulator"}
+        client, account, accounts = self.broker_connection(environment)
+        with self.lock:
+            self.client, self.environment = client, environment
+            self.account_number, self.accounts = account, accounts
+            self.settings["environment"] = environment
+            self.auto_enabled = False
+        return {"account_number": account, "accounts": accounts}
+
+    @staticmethod
+    def broker_connection(environment):
         production = environment == "Production"
         prefix = "TASTYTRADE_PROD_" if production else "TASTYTRADE_"
         secret, token = __import__("os").getenv(prefix + "CLIENT_SECRET", ""), __import__("os").getenv(prefix + "REFRESH_TOKEN", "")
@@ -218,12 +268,9 @@ class TradingService:
             raise RuntimeError("No brokerage accounts were returned.")
         first = accounts[0].get("account", accounts[0])
         account = str(first.get("account-number", ""))
-        with self.lock:
-            self.client, self.environment = client, environment
-            self.account_number, self.accounts = account, accounts
-            self.settings["environment"] = environment
-            self.auto_enabled = False
-        return {"account_number": account, "accounts": accounts}
+        if not account:
+            raise ValueError("Broker did not supply an account number.")
+        return client, account, accounts
 
     @staticmethod
     def _record_sim_trade(db, key, now, symbol, stamp, signal, action, quantity, price, pnl, reason):
@@ -238,26 +285,30 @@ class TradingService:
                         action.rsplit("_", 1)[1], symbol, quantity, price=price,
                         pnl=None if opened else pnl, source=reason)
 
-    def close_all_positions(self):
-        if self.finished == False:
-            return
-        self.finished = False
+    def close_all_positions(self, symbol=None, *, confirm_live=False):
+        if self.settings["environment"] == "Production":
+            if not confirm_live or self.environment != "Production" or not self.client or not self.account_number:
+                raise ValueError("Connect and confirm the production account before closing positions.")
+            with self.capital.guard():
+                return self._close_live_positions(symbol)
         key, now = self._simulator_key(), datetime.now(PT)
-
+        messages = []
         with sqlite3.connect(self.db_path) as db:
+            db.execute("BEGIN IMMEDIATE")
             open_positions = db.execute(
                     """
                     SELECT symbol, quantity, average_price, last_price
                     FROM sandbox_sim_positions
-                    WHERE account_key=?
+                    WHERE account_key=? AND (? IS NULL OR symbol=?)
                     """,
-                    (key,),
+                    (key, symbol, symbol),
                 ).fetchall()
 
             for symbol, quantity, average_price, last_price in open_positions:
                 mark = float(self.market_prices.get(symbol, last_price) or last_price or 0.0)
                 quantity = float(quantity)
                 if mark <= 0 or quantity == 0:
+                    messages.append(f"{symbol}: missing price or zero quantity.")
                     continue
 
                 action = "SIM_CLOSE_LONG" if quantity > 0 else "SIM_CLOSE_SHORT"
@@ -271,8 +322,55 @@ class TradingService:
                     "DELETE FROM sandbox_sim_positions WHERE account_key=? AND symbol=?",
                     (key, symbol),
                 )
-        self.finished = True
+                messages.append(f"{symbol}: sandbox position closed.")
         self.position_log.flush()
+        return messages or ["No matching open positions."]
+
+    def _close_live_positions(self, selected):
+        client, account = self.client, self.account_number
+        positions = client.get_positions(account)
+        working = client.live_orders(account)
+        view = self.capital.snapshot(client, account, payload(client.get_balances(account)), positions, working)
+        messages = []
+        for position in positions:
+            symbol = position["symbol"]
+            if selected and symbol != selected:
+                continue
+            if (position.get("underlying-symbol") or symbol) in view["protected"]:
+                continue
+            try:
+                if position.get("instrument-type") != "Equity":
+                    raise ValueError("Only equity closes are supported.")
+                if symbol in view["pending_symbols"]:
+                    raise ValueError("An order for this symbol is already pending.")
+                quantity = abs(number(position, "quantity"))
+                direction = position.get("quantity-direction")
+                if not quantity or direction not in {"Long", "Short"}:
+                    raise ValueError("Broker position size or direction is unavailable.")
+                side = "SELL" if direction == "Long" else "BUY"
+                action = "Sell to Close" if side == "SELL" else "Buy to Close"
+                mark, _ = self.feed.order_price(symbol, side)
+                mark = mark or number(position, "mark-price", "mark")
+                if mark <= 0:
+                    raise ValueError("No reference price available.")
+                if quantity.is_integer():
+                    order = client.build_equity_market_close(symbol, action, int(quantity), source="StockTrader/ManualClose")
+                else:
+                    if not payload(client.get_equity(symbol)).get("is-fractional-quantity-eligible"):
+                        raise ValueError("Broker does not allow fractional orders for this stock.")
+                    order = client.build_equity_order(symbol, action, quantity, mark, source="StockTrader/ManualClose",
+                                                      allow_fractional=True)
+                order["advanced-instructions"] = {"strict-position-effect-validation": True}
+                preview = payload(client.dry_run_order(account, order))
+                if preview.get("errors") or preview.get("warnings"):
+                    raise ValueError(f"Broker preview blocked: {preview}")
+                self.capital.send(client, account, "manual_close", order, quantity, 0,
+                                  confirm_live=True, risk_reference_price=mark,
+                                  max_order_notional=max(quantity*mark, float(order.get("value", 0))))
+                messages.append(f"{symbol}: close order submitted for {quantity:g} shares.")
+            except Exception as exc:
+                messages.append(f"{symbol}: {exc}")
+        return messages or ["No matching intraday positions."]
 
     def automate(self, action, arm=False, production_ack=False, live_phrase=""):
         with self.lock:
@@ -313,6 +411,12 @@ class TradingService:
         )
 
     def refresh(self):
+        if self.settings["environment"] == "Production":
+            with self.capital.guard():
+                return self._refresh()
+        return self._refresh()
+
+    def _refresh(self):
         with self.lock:
             cfg = dict(self.settings)
             client, env, account = self.client, self.environment, self.account_number
@@ -320,12 +424,25 @@ class TradingService:
         warnings = []
         production = cfg["environment"] == "Production"
         broker_ready = False
+        partition = None
+        manual_pending = set()
         if production and client and env == cfg["environment"] and account:
             try:
                 balance = payload(client.get_balances(account))
                 positions = client.get_positions(account)
                 positions_as_of = datetime.now(timezone.utc)
                 orders = client.get_orders(account)
+                partitioned = self.capital.enabled(account)
+                if partitioned or self.capital.has_pending_manual_close(account):
+                    working = client.live_orders(account)
+                    view = self.capital.snapshot(client, account, balance, positions, working)
+                    manual_pending = {r["symbol"] for r in view["pending"] if r["strategy"] == "manual_close"}
+                    partition = view if partitioned else None
+                    by_id = {str(order_body(o).get("id")):o for o in [*orders, *working]}
+                    protected = view["protected"]
+                    positions = [p for p in positions if (p.get("underlying-symbol") or p.get("symbol")) not in protected]
+                    orders = [o for o in by_id.values() if not (order_symbols(order_body(o)) & protected)
+                              and order_body(o).get("source") != "StockTrader/LongTerm"]
             except Exception as exc:
                 self.last_error = f"Broker refresh failed: {exc}"
                 balance, positions, orders = {}, [], []
@@ -392,8 +509,8 @@ class TradingService:
 
             age = max(0.0, (now - bar_end.tz_convert("UTC")).total_seconds())
             last_side, last_loc = get_last_signal(result)
-            last_signal_time = str(result.index[last_loc])
-            loc = last_loc if opening_scan else -1
+            last_signal_time = str(result.index[last_loc]) if last_loc is not None else None
+            loc = last_loc if opening_scan and last_loc is not None else -1
             row = result.iloc[loc]
             side = "BUY" if bool(row.buy_signal) else ("SELL" if bool(row.sell_signal) else "HOLD")
             close = float(frame.iloc[-1].Close)
@@ -409,9 +526,10 @@ class TradingService:
             record = {"symbol": symbol, "signal": side, "signal_time": signal_time,
                       "close": close, "bar_age_seconds": round(age),
                       "entry_data_ready": feed_status["connected"] and age <= max(30, 2 * seconds),
-                      "sentiment": sentiment.get(symbol), "priority": sentiment_priority(side, sentiment.get(symbol))[1],
+                      "sentiment": sentiment.get(symbol), "sentiment_priority": sentiment_priority(side, sentiment.get(symbol))[1],
                       "latest_signal":last_side, "latest_signal_time":last_signal_time}
             signals[symbol] = record
+        rank_reversals(self.feed, signals, cfg, now)
         self.market_prices = self.feed.prices(datetime.now(ET).timestamp())
         positions_out = []
         if production:
@@ -420,21 +538,29 @@ class TradingService:
                 qty = number(item, "quantity") * (-1 if str(item.get("quantity-direction", "Long")).lower() == "short" else 1)
                 mark = self.market_prices.get(symbol)
                 average = number(item, "average-open-price")
-                positions_out.append({"symbol": symbol, "quantity": qty, "average_price": average,
+                positions_out.append({"symbol": item.get("symbol") or symbol, "instrument_type": item.get("instrument-type"), "quantity": qty, "average_price": average,
                                       "mark": mark, "unrealized_pnl": (mark-average)*qty if mark is not None else None})
         else:
             self._simulator(cfg, signals, self.market_prices)
             positions_out = self._sim_positions(cfg)
 
         if broker_ready:
+            execution_signals = {s:r for s,r in signals.items() if s not in manual_pending}
+            if partition is not None:
+                protected = partition["protected"]
+                execution_signals = {s:r for s,r in execution_signals.items() if s not in protected}
+                cfg = dict(cfg, intraday_available=partition["intraday_available"],
+                           strategy_equity=partition["intraday_limit"],
+                           equity_key=f"Intraday:{account}:{partition['funding']}",
+                           reserved_symbols=partition["pending_symbols"])
             self._execute_orders(
                 cfg,
                 client,
                 account,
                 balance,
-                positions,
-                orders,
-                signals,
+                [p for p in positions if p.get("symbol") not in manual_pending],
+                [o for o in orders if not order_symbols(order_body(o)) & manual_pending],
+                execution_signals,
                 self.market_prices,
                 warnings,
                 frames
@@ -443,13 +569,17 @@ class TradingService:
         equity = []
         events = []
         baseline_nlv = 0.0
+        nlv = number(balance, "net-liquidating-value", "net_liquidating_value")
+        cash = number(balance, "cash-balance", "cash_balance")
         if production and account:
-            nlv = number(balance, "net-liquidating-value", "net_liquidating_value")
-            cash = number(balance, "cash-balance", "cash_balance")
+            equity_key = cfg.get("equity_key", account_key)
+            if partition is not None:
+                nlv = partition["intraday_limit"]
+                cash = cash - partition["ledger_cash"] - partition["daily_cash"]
             if nlv:
-                baseline_nlv = self._persist_equity(account_key, nlv, cash)
+                baseline_nlv = self._persist_equity(equity_key, nlv, cash)
             with sqlite3.connect(self.db_path) as db:
-                rows = db.execute("SELECT timestamp,net_liquidating_value,cash FROM equity WHERE account_key=? ORDER BY timestamp", (account_key,)).fetchall()
+                rows = db.execute("SELECT timestamp,net_liquidating_value,cash FROM equity WHERE account_key=? ORDER BY timestamp", (equity_key,)).fetchall()
                 events_rows = db.execute("SELECT created_at,symbol,side,status,details FROM signal_events WHERE account_key=? ORDER BY created_at DESC LIMIT 100", (account_key,)).fetchall()
             equity = [{"time": r[0], "value": r[1], "cash": r[2]} for r in rows]
             events = [{"time": r[0], "symbol": r[1], "signal": r[2], "status": r[3], "details": r[4]} for r in events_rows]
@@ -457,16 +587,16 @@ class TradingService:
         simulator = self._simulator_summary(cfg) if not production else {}
         if self.position_log.write_error:
             warnings.append(self.position_log.write_error)
-        snapshot = {"environment": cfg["environment"], "signals": sorted(signals.values(), key=lambda x: x["priority"], reverse=True),
+        snapshot = {"environment": cfg["environment"], "signals": sorted(signals.values(), key=reversal_priority, reverse=True),
                     "positions": positions_out, "simulator": simulator, "equity": equity, "events": events,
                     "market_data": feed_status, "interval": cfg["interval"], "period": cfg["period"], "watchlist": cfg["symbols"],
                     "bars": bars, "warnings": warnings, "connected": bool(client and env == cfg["environment"]),
                     "automation": bool(auto), "account_number": account,
                     "refreshed_at": datetime.now(PT).isoformat(timespec="seconds"),
-                    "net_liquidation_value": number(balance, "net-liquidating-value", "net_liquidating_value"),
-                    "cash": number(balance, "cash-balance", "cash_balance"),
+                    "net_liquidation_value": nlv, "cash": cash,
+                    "longterm_allocation_pct": partition["pct"] if partition else None,
                     "baseline_nlv": baseline_nlv,
-                    "profit_since_start": (number(balance, "net-liquidating-value", "net_liquidating_value") - baseline_nlv) if baseline_nlv else 0.0}
+                    "profit_since_start": nlv - baseline_nlv if baseline_nlv else 0.0}
         with self.lock:
             self.snapshot = snapshot
         return snapshot
@@ -544,7 +674,7 @@ class TradingService:
             elif in_regular_session:
                 for symbol, row in sorted(
                     signals.items(),
-                    key=lambda kv: kv[1].get("priority", 0),
+                    key=lambda kv: reversal_priority(kv[1]),
                     reverse=True,
                 ):
                     if symbol not in prices or float(prices[symbol] or 0) <= 0:
@@ -553,18 +683,21 @@ class TradingService:
                     price = float(prices[symbol])
                     position = db.execute(
                         """
-                        SELECT quantity, average_price
+                        SELECT quantity, average_price, last_price
                         FROM sandbox_sim_positions
                         WHERE account_key=? AND symbol=?
                         """,
                         (key, symbol),
                     ).fetchone()
-                    q, average_price = map(float, position) if position else (0.0, 0.0)
+                    q, average_price, last_price = map(float, position) if position else (0.0, 0.0, 0.0)
+                    stop_loss = .05
 
                     # Use the latest completed HalfTrend reversal to close an
                     # existing position, even when the current bar signal is HOLD.
-                    latest_side = str(row.get("latest_signal", row.get("signal", "HOLD"))).upper()
-                    latest_stamp = str(row.get("latest_signal_time") or row.get("signal_time") or now.isoformat())
+                    latest_side = row.get("latest_signal", row.get("signal"))
+                    if latest_side not in ("BUY", "SELL"):
+                        continue
+                    latest_stamp = row.get("latest_signal_time", row.get("signal_time"))
                     contrarian_side = (
                         "SELL" if q > 0 and latest_side == "SELL"
                         else "BUY" if q < 0 and latest_side == "BUY"
@@ -587,7 +720,8 @@ class TradingService:
                         continue
 
                     action = "NO_TRADE"
-                    realized_pnl = 0.0
+                    realized_pnl = q * (price - average_price)
+                    print(realized_pnl, symbol)
                     trade_qty = 0.0
 
                     if contrarian_side:
@@ -641,8 +775,8 @@ class TradingService:
                                 """,
                                 (key, symbol, signed_qty, price, price, now.isoformat()),
                             )
-
-                    elif (q > 0 and side == "SELL") or (q < 0 and side == "BUY"):
+                    # TODO: check whether stop loss works as intended
+                    elif (q > 0 and side == "SELL") or (q < 0 and side == "BUY") or (realized_pnl < -stop_loss):
                         realized_pnl = q * (price - average_price)
                         action = "SIM_CLOSE_LONG" if q > 0 else "SIM_CLOSE_SHORT"
                         trade_qty = abs(q)
@@ -834,7 +968,7 @@ class TradingService:
                 ORDER BY timestamp
                 """,
                 (
-                    account_key,
+                    cfg.get("equity_key", account_key),
                     now.date().isoformat() + "%"
                 )
             ).fetchall()
@@ -842,7 +976,7 @@ class TradingService:
         dayloss = bool(
             dayrows
             and float(dayrows[0][0]) > 0
-            and nlv <= float(dayrows[0][0]) * (
+            and cfg.get("strategy_equity", nlv) <= float(dayrows[0][0]) * (
                 1 - float(cfg["daily_loss_pct"]) / 100
             )
         )
@@ -1087,24 +1221,28 @@ class TradingService:
 
         ordered = sorted(
             signals.values(),
-            key=lambda row: (
-                row["priority"],
-                (row.get("sentiment") or {}).get("confidence", 0)
-            ),
+            key=reversal_priority,
             reverse=True
         )
 
+        partitioned = "intraday_available" in cfg
+        available = cfg.get("intraday_available", float("inf"))
+        sizing_equity = cfg.get("strategy_equity", nlv)
         for row in ordered:
 
             symbol = row["symbol"]
             side = row["signal"]
             stamp = row.get("signal_time")
+            if symbol in cfg.get("reserved_symbols", ()) and symbol not in active:
+                continue
 
             if symbol not in frames:
                 continue
 
             # Always inspect the most recent actual HalfTrend reversal.
             last_side, last_loc = get_last_signal(frames[symbol])
+            if last_side is None:
+                continue
 
             q = qty_by.get(symbol, 0.0)
 
@@ -1322,7 +1460,7 @@ class TradingService:
 
                 elif not row.get("entry_data_ready", True):
                     status = "Blocked"
-                    details = "Waiting for a recent completed Finnhub candle."
+                    details = "Waiting for a recent completed candle and live price feed."
                 elif any(mark <= 0 for _, _, mark in portfolio):
                     status = "Blocked"
                     details = "Waiting for Finnhub prices to value existing exposure."
@@ -1358,13 +1496,14 @@ class TradingService:
                         )
 
                         budget = min(
-                            nlv * float(cfg["allocation_pct"]) / 100,
+                            sizing_equity * float(cfg["allocation_pct"]) / 100,
+                            available,
                             buying,
                             cash,
                             float(cfg["max_order_notional"]),
                             max(
                                 0,
-                                nlv * float(cfg["max_portfolio_pct"]) / 100
+                                sizing_equity * float(cfg["max_portfolio_pct"]) / 100
                                 - long_exposure
                             )
                         )
@@ -1390,12 +1529,13 @@ class TradingService:
                         )
 
                         budget = min(
-                            nlv * float(cfg["allocation_pct"]) / 100,
+                            sizing_equity * float(cfg["allocation_pct"]) / 100,
+                            available,
                             buying,
                             float(cfg["max_order_notional"]),
                             max(
                                 0,
-                                nlv * float(cfg["max_portfolio_pct"]) / 100
+                                sizing_equity * float(cfg["max_portfolio_pct"]) / 100
                                 - short_exposure
                             )
                         )
@@ -1485,19 +1625,21 @@ class TradingService:
                     # confirmation; the next refresh must reconcile it.
                     # ---------------------------------------------
 
-                    client.submit_order(
-                        account,
-                        order,
-                        confirm_live=True,
-                        max_order_notional=(
-                            order_notional
-                            if contrarian_exit
-                            else float(cfg["max_order_notional"])
-                        ),
-                        risk_reference_price=(
-                            reference_price if reference_price > 0 else None
-                        )
-                    )
+                    track_entry = partitioned and not contrarian_exit
+                    if track_entry:
+                        maximum = (float(order["value"]) if "value" in order else qty * float(order["price"]))
+                        fees = amount((dry.get("fee-calculation") or {}).get("total-fees"))
+                        reserve = maximum + abs(fees)
+                        if not math.isfinite(reserve) or reserve > available:
+                            raise ValueError("Order exceeds remaining intraday funds.")
+                        available -= reserve
+                    options = dict(confirm_live=True, max_order_notional=(
+                        order_notional if contrarian_exit else float(cfg["max_order_notional"])),
+                        risk_reference_price=reference_price if reference_price > 0 else None)
+                    if track_entry:
+                        self.capital.send(client, account, "intraday", order, qty, reserve, **options)
+                    else:
+                        client.submit_order(account, order, **options)
 
                     status = (
                         "Contrarian close submitted (awaiting fill)"

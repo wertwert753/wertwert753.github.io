@@ -18,13 +18,37 @@ python stocktrader.py
 
 Open `http://127.0.0.1:8765` for full controls on the host computer. The service listens on all interfaces by default. Other devices on the trusted local network have view-only access. Set `STOCKTRADER_HOST` or `STOCKTRADER_PORT` to change the listener.
 
+## Long-term investing
+
+The **Long-Term** tab opens the five-factor investment model. **Rankings** scores the global universe at a selected close. **Paper portfolio** creates or advances the same simulated account used by the long-term CLI and displays its holdings and recent fills. **Backtest** compares a date range with both configured benchmarks. Running a backtest leaves the paper account untouched. The bundled dataset is synthetic, and the tab displays its name and last available date.
+
+From the host, use the paper and backtest controls in either dashboard environment. View-only users can inspect rankings and the paper portfolio. To use your own dated inputs, set `STOCKTRADER_LONGTERM_DATA`, `STOCKTRADER_LONGTERM_CONFIG`, or `STOCKTRADER_LONGTERM_ACCOUNT` before starting StockTrader. By default the account is `stocktrader_longterm/output/paper.sqlite3`. The [long-term model guide](stocktrader_longterm/README.md) describes the input formats and scoring rules.
+
+### Separate strategy funds
+
+Long-Term checks the global benchmark after each close for a severe downturn. Once 252 sessions are available, a close at least 20% below the trailing 252-session high and below the 200-session moving average triggers a full exit from long-term stocks. The model targets 90% of its dedicated capital in SGOV, the iShares 0–3 Month Treasury Bond ETF, with the balance in cash. It returns to equities when the close is within 10% of the trailing high and at or above the moving average. These are strategy defaults.
+
+In **Long-Term → Production**, choose **Preview next bond rotation order**. Confirm each proposed stock sale, then refresh balances after fills. The same control previews the SGOV purchase when exits clear, and its sale on recovery. Production uses the existing Tastytrade dry run, confirmation and long-term allocation limits. Include actual SGOV open and close prices in the live dataset. Paper and backtest trades use the next available open. Missing ETF quotes leave sale proceeds in cash.
+
+| Mode | Capital and execution |
+| --- | --- |
+| Long-Term → Paper portfolio | Uses the long-term configuration's `initial_cash` and its own paper SQLite ledger. Paper fills and capital changes in intraday Sandbox are independent. |
+| Long-Term → Production | Connects to Tastytrade independently of the intraday environment. Starts with a 0% allocation. On the host, connect, verify the displayed account number, enter a percentage below 100%, and save it. |
+| Intraday → Production | Uses the remaining capital in that brokerage account. Long-term holdings and outstanding orders are excluded from intraday sizing, signal exits, and end-of-day closeout. |
+
+The percentage applies to broker net liquidation equity. For example, a 20% allocation on a $10,000 cash account funds long-term trading with $2,000 and leaves $8,000 for intraday. Increases require available broker cash. Long-term buys must fit both the current percentage ceiling and the strategy's own remaining cash after working buys and estimated fees. Gains and losses accrue to the strategy. Saving the same percentage after a loss does not replenish it from intraday. Lowering the cap stops excess purchases immediately. To release capital tied up in shares, preview the model's reductions, submit the desired sales, then save the lower allocation again after fills settle.
+
+The live tab uses reviewed model orders, one symbol at a time. Supply actual USD historical inputs using `STOCKTRADER_LONGTERM_DATA` and set `"live_eligible": true` in that dataset's `dataset.json`. Keep the data current through the most recent completed session. The bundled synthetic sample is for rankings, paper trading and backtests. Choose a symbol and preview its target adjustment. The preview shows the account, action, whole shares, day limit at the signal close, estimated fees and maximum notional. Type `ENABLE LIVE TRADING` and submit within two minutes. Tastytrade determines whether a limit order fills.
+
+The application persists strategy funding, order identifiers, fills and reservations per brokerage account in the dashboard database. A symbol with an existing intraday or outside holding cannot be acquired by Long-Term. Refresh balances to reconcile partial fills, cancellations and completed sales. An uncertain submission stays reserved until the broker record can be identified. Missing marks or mismatched holdings suspend new exposure. Keep the dashboard database when moving the application. Broker-level dividends, corporate actions and externally initiated trades may require reconciliation. The percentage is enforced by this application within the shared brokerage account.
+
 ## Candles and coverage
 
 The saved watchlist supports up to 50 unique symbols. On upgrade, StockTrader keeps the first 50 in the existing list order. A new installation starts with NVDA, AAPL, and MSFT. Edit **Watchlist** to change the list. The Finnhub stream has 50 slots shared by both modes. It requests confirmed Production holdings first, then open Sandbox holdings, then watchlist symbols in saved order. Each symbol uses one slot. The dashboard names any symbols awaiting a free slot, and they return to the feed automatically as slots open. Connect the Production account to discover its current holdings.
 
-Both 5-second and 15-second OHLCV candles are collected continuously while the service runs. **Candlestick interval** selects the chart and strategy interval. Both intervals are available immediately after switching if the service has already collected trades. The chart shows up to 300 completed candles. Strategy signals start after at least ten completed candles and enough history for the chosen amplitude.
+1-second, 5-second, and 15-second OHLCV candles are collected continuously while the service runs. **Candlestick interval** selects the chart and strategy interval. All three intervals are available immediately after switching if the service has already collected trades. The chart shows up to 300 completed candles. Strategy signals start after at least ten completed candles and enough history for the chosen amplitude.
 
-**Candle lookback** sets the window used by the chart and strategy. For 5-second candles, choose 1, 5, or 15 minutes. For 15-second candles, choose 5, 15, or 30 minutes or 1 hour. Both also offer the existing 7-day default. Short windows end at the most recent candle boundary. A window with no recorded trades is empty.
+**Candle lookback** sets the window used by the chart and strategy. For 1-second candles, choose 1 or 5 minutes. For 5-second candles, choose 1, 5, or 15 minutes. For 15-second candles, choose 5, 15, or 30 minutes or 1 hour. All three also offer the existing 7-day default. Short windows end at the most recent candle boundary. A window with no recorded trades is empty.
 
 Buckets align to UTC trade timestamps. The earliest and latest reported trades determine the open and close, and volume sums the reported share sizes. The collector allows one second for late batches, skips partial buckets when it subscribes or reconnects, and leaves a gap when it observes no trades. Completed candles persist in `trading_dashboard.sqlite3`. Sub-minute history begins with local collection. The dashboard also supports 1-, 5-, 15-, 30-, and 60-minute candles and requests historical minute data from Finnhub when the selected interval and account entitlement allow it.
 
@@ -39,6 +63,10 @@ Sandbox runs a local virtual portfolio with configurable starting equity and all
 Production market data starts before the broker connects. **Connect account** loads balances and holdings. New automated entries require the acknowledgement controls and the exact phrase `ENABLE LIVE TRADING`. Production uses a fresh Finnhub ask for buys and bid for sells when the key has bid/ask access. A recent streamed trade supplies the reference when a fresh bid/ask is unavailable. The maximum price gap, buying power, exposure caps, order cap, and daily loss checks still apply. Tastytrade dry-runs orders before submission. Closing a contrarian position and the existing pre-close logic can run while new entries are disabled.
 
 StockTrader measures Production equity from broker balances and logs confirmed position changes from fills or reconciled holdings. Sandbox and Production position events appear in `stocktrader-positions.log` beside the database. To watch the log in PowerShell, run `Get-Content .\stocktrader-positions.log -Tail 20 -Wait`.
+
+### Intraday reversal priority
+
+The selected interval supplies the BUY or SELL reversal. StockTrader checks the latest completed HalfTrend reversal on each of the next three larger supported intervals for the same symbol. For a 1s selection, those intervals are 5s, 15s, and 1m. Only same-day reversals in the selected direction count. Four matching intervals give priority 4, three give 3, two give 2, and the selected reversal alone gives 1. HOLD has priority 0. Near the top of the interval list, only available larger intervals can contribute. The dashboard lists the matching intervals. Sandbox and Production use this ordering for entries, with news sentiment breaking ties.
 
 ## Article sentiment
 

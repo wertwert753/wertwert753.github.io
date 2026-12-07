@@ -1,5 +1,7 @@
 # -*- mode: python ; coding: utf-8 -*-
-datas = [('stocktrader.py', '.'), ('stocktrader.html', '.')]
+datas = [('stocktrader.py', '.'), ('stocktrader.html', '.'),
+         ('stocktrader_longterm/config.json', 'stocktrader_longterm'),
+         ('stocktrader_longterm/sample', 'stocktrader_longterm/sample')]
 binaries = []
 hiddenimports = ['fastapi', 'uvicorn', 'pydantic', 'pandas', 'plotly.graph_objects', 'websockets.asyncio.client', 'dotenv', 'zoneinfo.ZoneInfo', 'market_data', 'strategy', 'sentiment_store', 'observed_universe', 'trading_service', 'tastytrade_client_orders', 'article_sentiment', 'sentiment_scheduler', 'transformers', 'torch']
 

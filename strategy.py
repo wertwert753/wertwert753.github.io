@@ -219,13 +219,13 @@ def run_csv_backtest(prices: pd.DataFrame, starting_cash: float, amplitude: int,
 
 
 def get_last_signal(df):
-    """Return the most recent HalfTrend reversal as (signal, row location)."""
+    """Return the latest BUY/SELL and its row, or (None, None) before a reversal."""
 
     buy_signals = df.index[df["buy_signal"].fillna(False).astype(bool)]
     sell_signals = df.index[df["sell_signal"].fillna(False).astype(bool)]
 
     if len(buy_signals) == 0 and len(sell_signals) == 0:
-        return "HOLD", max(0, len(df) - 1)
+        return None, None
 
     last_buy_loc = (
         df.index.get_loc(buy_signals[-1])

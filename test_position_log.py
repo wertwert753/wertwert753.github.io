@@ -7,6 +7,7 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 from trading_service import ET, TradingService
+from tastytrade_client_orders import TastytradeClient
 
 
 class PositionLogTests(unittest.TestCase):
@@ -23,6 +24,35 @@ class PositionLogTests(unittest.TestCase):
         signals = {symbol: {"signal": side, "signal_time": self.now.isoformat()}
                    for symbol, side in sides.items()}
         self.service._simulator(self.service.settings, signals, {s: 10 for s in signals})
+
+    def test_manual_row_close_only_removes_selected_simulator_position(self):
+        self.simulate(AAA="BUY", BBB="SELL")
+        self.service.close_all_positions("BBB")
+        self.assertEqual([p["symbol"] for p in self.service._sim_positions(self.service.settings)], ["AAA"])
+        self.assertEqual(self.service.close_all_positions("BBB"), ["No matching open positions."])
+
+    def test_live_close_all_and_repeat_respect_ownership_and_pending_orders(self):
+        service = self.service
+        service.settings["environment"] = service.environment = "Production"
+        service.account_number = "TEST"
+        client = service.client = Mock()
+        client.build_equity_market_close.side_effect = TastytradeClient.build_equity_market_close
+        client.get_positions.return_value = [
+            {"symbol":s, "quantity":2, "instrument-type":"Equity", "quantity-direction":direction, "mark":10}
+            for s,direction in [("AAA","Long"),("BBB","Short"),("CCC","Long")]]
+        client.get_balances.return_value = {"net-liquidating-value":100, "cash-balance":50, "equity-buying-power":50}
+        client.live_orders.return_value = [{"source":"StockTrader/LongTerm", "status":"Working", "legs":[{"symbol":"CCC"}]}]
+        client.dry_run_order.return_value = {}
+        client.submit_order.return_value = {}
+        client.find_order.return_value = None
+        with patch.object(service.feed, "order_price", return_value=(10,"test")):
+            with self.assertRaises(ValueError):
+                service.close_all_positions()
+            service.close_all_positions("BBB", confirm_live=True)
+            service.close_all_positions(confirm_live=True)
+        legs = [call.args[1]["legs"][0] for call in client.submit_order.call_args_list]
+        self.assertEqual([(l["symbol"],l["action"],l["quantity"]) for l in legs],
+                         [("BBB","Buy to Close",2),("AAA","Sell to Close",2)])
 
     def test_signal_manual_and_end_of_day_closes(self):
         self.simulate(AAA="BUY", BBB="SELL")

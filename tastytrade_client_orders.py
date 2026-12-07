@@ -9,6 +9,8 @@ from __future__ import annotations
 import time
 import uuid
 import math
+import re
+from datetime import datetime, timedelta
 import requests
 
 SANDBOX_URL = "https://api.cert.tastyworks.com"
@@ -17,6 +19,10 @@ PRODUCTION_URL = "https://api.tastyworks.com"
 
 class TastytradeAPIError(RuntimeError):
     pass
+
+
+class OrderRejected(TastytradeAPIError):
+    """The broker explicitly refused the submission."""
 
 
 class TastytradeClient:
@@ -79,7 +85,10 @@ class TastytradeClient:
             self._refresh_access_token()
             return self._request(method, path, params=params, json_body=json_body, retry_auth=False)
         if not response.ok:
-            raise TastytradeAPIError(f"{method} {path} failed ({response.status_code}): {response.text[:1000]}")
+            error = TastytradeAPIError
+            if method == "POST" and path.endswith("/orders") and response.status_code in (400,401,403,404,422):
+                error = OrderRejected
+            raise error(f"{method} {path} failed ({response.status_code}): {response.text[:1000]}")
         if not response.content:
             return {}
         try:
@@ -106,7 +115,27 @@ class TastytradeClient:
         return self._request("GET", f"/accounts/{account_number}/balances")
 
     def get_positions(self, account_number):
-        return self._items(self._request("GET", f"/accounts/{account_number}/positions"))
+        return self._items(self._request("GET", f"/accounts/{account_number}/positions", params={"include-marks":"true"}))
+
+    def live_orders(self, account):
+        return self._items(self._request("GET", f"/accounts/{account}/orders/live"))
+
+    def order_by_id(self, account, broker_id):
+        return self._request("GET", f"/accounts/{account}/orders/{int(broker_id)}")
+
+    def find_order(self, account, external, created):
+        start = (datetime.fromisoformat(created).date() - timedelta(days=1)).isoformat()
+        page = 0
+        while True:
+            result = self._request("GET", f"/accounts/{account}/orders", params={
+                "start-date": start, "page-offset": page, "per-page": 100})
+            for item in self._items(result):
+                order = item.get("order", item)
+                if order.get("external-identifier") == external:
+                    return order
+            if page + 1 >= int(result.get("pagination", {}).get("total-pages", 1)):
+                return None
+            page += 1
 
     def get_equity(self, symbol):
         """Return the broker's current tradability and fractional-share flags."""
@@ -126,8 +155,8 @@ class TastytradeClient:
     def build_equity_order(symbol, action, quantity, limit_price, source="StockTrader",
                            allow_fractional=False):
         symbol = str(symbol).strip().upper()
-        if not symbol.isalnum() or not (1 <= len(symbol) <= 6):
-            raise ValueError("Ticker must be 1–6 alphanumeric characters.")
+        if not re.fullmatch(r"[A-Z0-9]{1,6}(?:[./-][A-Z0-9]{1,2})?", symbol):
+            raise ValueError("Invalid equity ticker or share-class suffix.")
         if action not in ("Buy to Open", "Sell to Close", "Sell to Open", "Buy to Close"):
             raise ValueError("Action must be Buy to Open, Sell to Close, Sell to Open, or Buy to Close.")
         quantity = float(quantity)

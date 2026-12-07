@@ -7,7 +7,7 @@ from unittest.mock import Mock, patch
 
 import pandas as pd
 
-from trading_service import ET, TradingService
+from trading_service import ET, TradingService, rank_reversals, reversal_priority
 
 
 class TradingDayTests(unittest.TestCase):
@@ -32,6 +32,15 @@ class TradingDayTests(unittest.TestCase):
         ):
             return self.service.refresh()
 
+    def test_no_reversal_has_no_latest_side_or_timestamp(self):
+        index = pd.date_range(end=self.now, periods=12, freq="min")
+        snapshot = self.refresh(index, [10] * len(index))
+        row, = snapshot["signals"]
+        self.assertIsNone(row["latest_signal"])
+        self.assertIsNone(row["latest_signal_time"])
+        self.assertEqual((row["signal"], row["priority"]), ("HOLD", 0))
+        self.assertFalse(snapshot["simulator"]["trades"])
+
     def test_friday_reversal_is_ignored_until_monday_reversal_completes(self):
         friday = pd.date_range("2026-11-20 15:50", periods=10, freq="min", tz=ET)
         monday = pd.date_range("2026-11-23 09:30", periods=3, freq="min", tz=ET)
@@ -48,6 +57,32 @@ class TradingDayTests(unittest.TestCase):
         after = self.refresh(index, prices)
         self.assertEqual(after["signals"][0]["signal_time"], str(index[-1]))
         self.assertEqual(after["simulator"]["trades"][0]["action"], "SIM_OPEN_LONG")
+
+    def test_four_reversal_tiers_use_latest_completed_same_day_signal(self):
+        now = pd.Timestamp(self.now)
+        signals = {s: {"signal": "SELL", "sentiment_priority": 100-i}
+                   for i, s in enumerate("ABCD")}
+        signals["E"] = {"signal": "HOLD"}
+        def frames(symbols, seconds, days, cutoff):
+            index = pd.date_range(end=now, periods=13, freq=pd.Timedelta(seconds=seconds))
+            result = {}
+            for i, symbol in enumerate("ABCD"):
+                matches = seconds in (5, 15, 60)[:i]
+                frame = pd.DataFrame(False, index=index, columns=["buy_signal", "sell_signal"])
+                frame.iloc[-5, 1] = True
+                frame.iloc[-3, 1 if matches else 0] = True
+                frame.iloc[-1, 0 if matches else 1] = True  # Still open
+                result[symbol] = frame
+            return result
+        with patch.object(self.service.feed, "frames", side_effect=frames) as reads, patch(
+            "trading_service.crossover_signals", side_effect=lambda frame, **kw: frame
+        ):
+            rank_reversals(self.service.feed, signals, dict(self.service.settings, interval="1s"), now)
+        self.assertEqual([call.args[1] for call in reads.call_args_list], [5, 15, 60])
+        self.assertEqual([row["priority"] for row in signals.values()], [1, 2, 3, 4, 0])
+        self.assertEqual(signals["D"]["aligned_intervals"], ["1s", "5s", "15s", "1m"])
+        self.assertEqual(sorted(signals, key=lambda s: reversal_priority(signals[s]), reverse=True),
+                         list("DCBAE"))
 
     def test_first_scan_each_day_uses_the_actual_same_day_reversal(self):
         friday = pd.date_range("2026-11-20 15:50", periods=10, freq="min")

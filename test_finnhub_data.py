@@ -41,6 +41,10 @@ class FeedTests(unittest.TestCase):
         self.feed.ingest({"type": "trade", "data": [tick("AAA", 2000, 1000, 100)]}, 17000)
         self.feed.flush(21000)
         feed = FinnhubFeed(self.path)
+        ones = feed.frames(["AAA"], 1, 1, 21)["AAA"]
+        self.assertEqual(ones.index.second.tolist(), [1, 4, 5, 15])
+        self.assertEqual(ones.values.tolist(), [[12, 12, 12, 12, 1], [14, 14, 11, 11, 5],
+                                               [16, 16, 16, 16, 4], [9, 9, 9, 9, 6]])
         fives = feed.frames(["AAA", "BBB", "OTHER"], 5, 1, 21)
         self.assertEqual(set(fives), {"AAA", "BBB"})
         self.assertEqual(fives["AAA"].values.tolist(),
@@ -76,7 +80,7 @@ class FeedTests(unittest.TestCase):
     def test_both_modes_use_same_candles_and_include_all_holdings(self):
         save_observed_symbols(self.path, ["AAA", "BBB"])
         service = TradingService(self.path)
-        service.feed._store([("AAA", seconds, 60, 10, 12, 9, 11, 3) for seconds in (5, 15)])
+        service.feed._store([("AAA", seconds, 60, 10, 12, 9, 11, 3) for seconds in (1, 5, 15)])
         with sqlite3.connect(self.path) as db:
             db.execute("INSERT INTO sandbox_sim_positions VALUES('Sandbox:simulator','SIM',1,10,10,'test')")
         with patch("trading_service.datetime") as clock:
@@ -87,7 +91,7 @@ class FeedTests(unittest.TestCase):
             broker.get_positions.return_value = [{"symbol": "LIVE", "quantity": 1}]
             service.environment, service.account_number, service.client = "Production", "acct", broker
             for mode in ("Production", "Sandbox"):
-                for interval in ("5s", "15s"):
+                for interval in ("1s", "5s", "15s"):
                     service.configure({"environment": mode, "interval": interval})
                     snapshot = service.refresh()
                     self.assertEqual(snapshot["bars"]["AAA"]["volume"], [3])
@@ -137,19 +141,34 @@ class FeedTests(unittest.TestCase):
             self.assertEqual(request.call_args.kwargs["resolution"], "1")
         self.assertEqual(self.feed.frames(["AAA"], 60, 7, 150)["AAA"].values.tolist(),
                          [[1, 2, 1, 2, 10]])
-        for seconds in (5, 15):
+        for seconds in (1, 5, 15):
             self.assertEqual(self.feed.frames(["AAA"], seconds, 7, 150), {})
+
+    def test_long_intervals_use_completed_finnhub_trade_candles(self):
+        for interval, seconds in (("5m", 300), ("15m", 900), ("30m", 1800), ("60m", 3600)):
+            with self.subTest(interval=interval):
+                self.feed.configure(["AAA"], interval, 7)
+                self.assertEqual(self.feed.history, (seconds, 7))
+                self.assertEqual(self.feed.status()["candle_provider"], "Finnhub")
+        self.feed.ingest({"type": "trade", "data": [
+            {"s":"AAA", "t":3601000, "p":10, "v":2},
+            {"s":"AAA", "t":3602000, "p":12, "v":3}]}, 3602000)
+        self.feed.flush(7202000)
+        for seconds in (300, 900, 1800, 3600):
+            self.assertEqual(self.feed.frames(["AAA"], seconds, 7, 3600 + seconds - 1), {})
+            frame = self.feed.frames(["AAA"], seconds, 7, 3600 + seconds)["AAA"]
+            self.assertEqual(frame.values.tolist(), [[10,12,10,12,5]])
 
     def test_short_lookbacks_select_complete_candles_in_both_modes(self):
         service = TradingService(self.path)
         end = pd.Timestamp("2026-11-28 17:00:00", tz="UTC")
         boundary = int(end.timestamp())
         service.feed._store(("AAA", seconds, stamp, 10, 10, 10, 10, 1)
-                            for seconds in (5, 15)
+                            for seconds in (1, 5, 15)
                             for stamp in range(boundary - 3660, boundary + seconds, seconds))
-        windows = {"5s": {"1m": 60, "5m": 300, "15m": 900},
+        windows = {"1s": {"1m": 60, "5m": 300}, "5s": {"1m": 60, "5m": 300, "15m": 900},
                    "15s": {"5m": 300, "15m": 900, "30m": 1800, "1h": 3600}}
-        now = end + pd.Timedelta(seconds=2.5)
+        now = end + pd.Timedelta(seconds=0.5)
         with patch("trading_service.datetime") as clock:
             clock.now.side_effect = lambda tz: now.tz_convert(tz).to_pydatetime()
             for mode in ("Sandbox", "Production"):
@@ -188,7 +207,7 @@ class FeedTests(unittest.TestCase):
         ]}, (start + 16) * 1000)
         feed.flush((start + 61) * 1000)
         for mode in ("Sandbox", "Production"):
-            for interval in ("5s", "15s", "1m"):
+            for interval in ("1s", "5s", "15s", "1m"):
                 with self.subTest(mode=mode, interval=interval):
                     service.configure({"environment": mode, "interval": interval})
                     snapshot = service.refresh()

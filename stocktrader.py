@@ -15,11 +15,17 @@ from fastapi.responses import HTMLResponse, JSONResponse
 from pydantic import BaseModel, Field
 
 from trading_service import TradingService
+from longterm_dashboard import longterm_router
+from daily_simulator import DailySimulator
+from daily_production import DailyProduction
 
 APP_DIR = Path(__file__).resolve().parent
 load_dotenv(APP_DIR / "finnhub.env")
 load_dotenv(APP_DIR / "tastytrade.env")
+load_dotenv(APP_DIR / "massive.env")
 service = TradingService(APP_DIR / "trading_dashboard.sqlite3")
+daily_sim = DailySimulator(APP_DIR / "daily_news_paper.sqlite3")
+daily_live = DailyProduction(service, daily_sim)
 refresh_lock = asyncio.Lock()
 
 
@@ -44,10 +50,30 @@ async def sentiment_worker():
         await asyncio.sleep(30)
 
 
+async def daily_worker():
+    while True:
+        try:
+            await asyncio.to_thread(daily_sim.step)
+        except Exception as exc:
+            daily_sim.message = f"Daily simulator will retry in one minute. {exc}"
+            await asyncio.sleep(60)
+        else:
+            await asyncio.sleep(5)
+
+
+async def daily_production_worker():
+    while True:
+        try:
+            await asyncio.to_thread(daily_live.run)
+        except Exception as exc:
+            daily_live.error = str(exc)
+        await asyncio.sleep(15)
+
+
 @asynccontextmanager
 async def lifespan(_app):
     tasks = [asyncio.create_task(worker()) for worker in
-             (service.feed.run, service.feed.backfill_minutes, refresh_worker, sentiment_worker)]
+             (service.feed.run, service.feed.backfill_minutes, refresh_worker, sentiment_worker, daily_worker, daily_production_worker)]
     try:
         yield
     finally:
@@ -65,6 +91,9 @@ def is_local_request(request: Request):
         return ipaddress.ip_address(peer).is_loopback
     except ValueError:
         return False
+
+
+app.include_router(longterm_router(is_local_request, service))
 
 
 @app.middleware("http")
@@ -85,6 +114,9 @@ class Controls(BaseModel):
     production_ack: bool = False
     live_phrase: str = ""
     virtual_equity: float | None = None
+    symbol: str | None = None
+    target_environment: str | None = None
+    target_account: str | None = None
 
 
 class SentimentRequest(BaseModel):
@@ -97,6 +129,35 @@ class SentimentRequest(BaseModel):
 def home():
     return HTMLResponse((APP_DIR / "stocktrader.html").read_text(encoding="utf-8"),
                         headers={"Cache-Control": "no-store"})
+
+
+@app.get("/api/daily-simulator")
+def daily_simulator_state():
+    return daily_sim.snapshot()
+
+
+class DailyControl(BaseModel):
+    action: str
+    account: str | None = None
+    reserve: float | None = None
+    confirmation: str = ""
+
+
+@app.get("/api/daily-trader/production")
+def daily_production_state(local=Depends(is_local_request)):
+    if not local:
+        raise HTTPException(403, "Daily Trader production is available on the StockTrader host.")
+    return {**daily_live.state, "error": daily_live.error}
+
+
+@app.post("/api/daily-trader/production")
+def daily_production_control(request: DailyControl, local=Depends(is_local_request)):
+    if not local:
+        raise HTTPException(403, "Daily Trader production controls require local access.")
+    try:
+        return daily_live.control(request.action, request.account, request.reserve, request.confirmation)
+    except Exception as exc:
+        raise HTTPException(400, str(exc)) from exc
 
 
 @app.get("/api/state")
@@ -127,6 +188,16 @@ async def controls(request: Controls, _local=Depends(is_local_request)):
         raise HTTPException(403, "Trading controls are available only on the StockTrader host.")
     try:
         async with refresh_lock:
+            if request.action in {"close_position", "close_all_positions"}:
+                if (request.target_environment != service.settings["environment"] or
+                        request.target_account != service.account_number):
+                    raise HTTPException(409, "The selected account changed. Refresh the dashboard.")
+                symbol = (request.symbol or "").strip() if request.action == "close_position" else None
+                if symbol == "":
+                    raise HTTPException(400, "Choose an open position.")
+                result = await asyncio.to_thread(service.close_all_positions, symbol, confirm_live=request.production_ack)
+                snapshot = await asyncio.to_thread(service.refresh)
+                return {"result": result, "snapshot": snapshot}
             service.configure(request.settings)
             if request.action == "connect":
                 result = await asyncio.to_thread(service.connect, service.settings["environment"])
@@ -135,8 +206,6 @@ async def controls(request: Controls, _local=Depends(is_local_request)):
                     raise HTTPException(400, "Enter a virtual equity amount.")
                 await asyncio.to_thread(service.set_virtual_equity, request.virtual_equity)
                 result = {"virtual_equity": request.virtual_equity}
-            elif request.action == "close_all_positions":
-                result = await asyncio.to_thread(service.close_all_positions)
             elif request.action in {"start", "stop"}:
                 service.automate(request.action, request.arm, request.production_ack, request.live_phrase)
                 result = {"automation": service.auto_enabled}

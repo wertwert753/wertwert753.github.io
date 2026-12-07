@@ -11,16 +11,143 @@ import threading
 import time
 from urllib.parse import urlencode
 
+import os
+import requests
 import pandas as pd
 import requests
 from websockets.asyncio.client import connect
+from tradingview_screener import Query, col
+from collections import defaultdict
+from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
+from dotenv import load_dotenv
+from pathlib import Path
 
-INTERVAL_SECONDS = {"5s": 5, "15s": 15, "1m": 60, "5m": 300, "15m": 900, "30m": 1800, "60m": 3600}
+
+import os
+import time
+import sqlite3
+import requests
+import threading
+import logging
+
+from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
+from contextlib import closing
+
+logger = logging.getLogger(__name__)
+
+INTERVAL_SECONDS = {"1s": 1, "5s": 5, "15s": 15, "1m": 60, "5m": 300, "15m": 900, "30m": 1800, "60m": 3600}
 COLUMNS = ["Open", "High", "Low", "Close", "Volume"]
 # Give batched / out-of-order trades a moment to arrive before publishing a bar.
 LATENESS_MS = 1000
 MAX_TRADE_AGE = 30
 
+most_active_penny_stocks = [
+    "AIMD",
+    "SKYE",
+    "AIM",
+    "NXTT",
+    "BGLC",
+    "CIIT",
+    "NEXM",
+    "OBAI",
+    "BTQ",
+    "GCTK",
+    "JAGU",
+    "DEFT",
+    "AIB",
+    "ARAI",
+    "STKE",
+    "GEMI",
+    "YOOV",
+    "TDIC",
+    "HXHX",
+    "CAPR",
+    "RAYA",
+    "NCPL",
+    "DOGZ",
+    "LVWR",
+    "NRSN",
+    "SEAT",
+    "AREC",
+    "PMVP",
+    "ALGS",
+    "SES",
+    "BTBT",
+    "RXT",
+    "PYPD",
+    "OPEN",
+    "ENVX",
+    "SPRY",
+    "DPRO",
+    "RCAT",
+    "SIDU",
+    "XRX",
+    "BKKT",
+    "POET",
+    "ASPI",
+    "IVVD",
+    "CCCC",
+    "DDD",
+    "ZENA",
+    "BNGO",
+    "CODX",
+    "CRMT"
+]
+
+most_active_stocks = [
+    "NVDA",
+    "INTC",
+    "TSLA",
+    "AMD",
+    "AAPL",
+    "AMZN",
+    "PLTR",
+    "F",
+    "SOFI",
+    "PLUG",
+    "GRAB",
+    "NIO",
+    "NU",
+    "NOK",
+    "AAL",
+    "RIG",
+    "IREN",
+    "WULF",
+    "CIFR",
+    "CRWV",
+    "SMCI",
+    "SNAP",
+    "T",
+    "ONDS",
+    "OPEN",
+    "BBD",
+    "ABEV",
+    "BAC",
+    "MARA",
+    "RIOT",
+    "CLSK",
+    "BITF",
+    "SOUN",
+    "BBAI",
+    "ACHR",
+    "JOBY",
+    "RIVN",
+    "LCID",
+    "HOOD",
+    "COIN",
+    "META",
+    "MSFT",
+    "GOOGL",
+    "MU",
+    "SNDK",
+    "AVGO",
+    "VALE",
+    "PFE",
+    "UBER",
+    "HIMS"
+]
 
 class FinnhubError(RuntimeError):
     def __init__(self, message, status=None):
@@ -34,7 +161,7 @@ def finnhub_get(endpoint, **params):
         raise FinnhubError("Set FINNHUB_API_KEY in finnhub.env or the environment.")
     try:
         response = requests.get("https://finnhub.io/api/v1/" + endpoint, params=params,
-                                headers={"X-Finnhub-Token": key}, timeout=(4, 10))
+                                headers={"X-Finnhub-Token": key}, timeout=(None, None))
         if not response.ok:
             raise FinnhubError(f"Finnhub {endpoint} returned HTTP {response.status_code}.", response.status_code)
         data = response.json()
@@ -96,7 +223,7 @@ class FinnhubFeed:
 
     def status(self):
         with self.lock:
-            return {"connected": self.connected, "requested": len(self.symbols),
+            return {"candle_provider": "Finnhub", "connected": self.connected, "requested": len(self.symbols),
                     "seen": len(self.latest), "waiting": [s for s in self.symbols if s not in self.latest],
                     "error": self.error, "history_error": self.history_error if self.history else "",
                     "local_minute_history": self.history is not None and self.minute_history_denied}
@@ -225,12 +352,10 @@ class FinnhubFeed:
                         self.latest.pop(symbol, None)
             for symbol in targets:
                 if symbol not in self.subscribed_at:
-                    print(f"Subscribing to {symbol}")
                     await ws.send(json.dumps({"type": "subscribe", "symbol": symbol}))
                     self.subscribed_at[symbol] = time.time_ns() // 1_000_000
             try:
                 raw = await asyncio.wait_for(ws.recv(), timeout=0.5)
-                print(raw)
             except asyncio.TimeoutError:
                 pass
             else:

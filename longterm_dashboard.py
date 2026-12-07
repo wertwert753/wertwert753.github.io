@@ -1,0 +1,157 @@
+"""Web access to the long-term model and its local paper account."""
+from contextlib import contextmanager
+from datetime import date
+import os
+from pathlib import Path
+import sqlite3
+
+from fastapi import APIRouter, Depends, HTTPException
+from pydantic import BaseModel, Field
+import requests
+import longterm_live
+from tastytrade_client_orders import TastytradeAPIError
+
+from stocktrader_longterm.data import Market, ROOT, settings
+from stocktrader_longterm.model import rank
+from stocktrader_longterm.defense import BOND, BOND_WEIGHT, is_defensive
+from stocktrader_longterm.runner import inspect_account, paper, replay
+
+
+class ReplayDates(BaseModel):
+    start: date
+    end: date
+
+
+class PaperDates(BaseModel):
+    start: date | None = None
+    through: date
+
+
+class LiveAllocation(BaseModel):
+    account: str
+    percent: float = Field(ge=0, lt=100, allow_inf_nan=False)
+
+
+class LiveSymbol(BaseModel):
+    symbol: str = Field(min_length=1, max_length=20)
+
+
+class LiveConfirm(BaseModel):
+    token: str
+    phrase: str
+
+
+def model_inputs():
+    cfg = settings(os.getenv("STOCKTRADER_LONGTERM_CONFIG", ROOT / "config.json"))
+    market = Market(os.getenv("STOCKTRADER_LONGTERM_DATA", ROOT / "sample"), cfg)
+    return market, cfg
+
+
+def account_path():
+    return Path(os.getenv("STOCKTRADER_LONGTERM_ACCOUNT", ROOT / "output" / "paper.sqlite3"))
+
+
+@contextmanager
+def model_errors():
+    try:
+        yield
+    except (ValueError, KeyError, OSError, sqlite3.Error, TastytradeAPIError, requests.RequestException) as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
+def longterm_router(local_access, service=None):
+    router = APIRouter(prefix="/api/longterm")
+
+    def require_local(local: bool = Depends(local_access)):
+        if not local:
+            raise HTTPException(403, "Long-term controls are available on the StockTrader host.")
+
+    @router.get("/rankings")
+    def rankings(as_of: date | None = None, local: bool = Depends(local_access)):
+        with model_errors():
+            market, cfg = model_inputs()
+            day = market.session_on_or_before(as_of.isoformat() if as_of else None)
+            ratings = [
+                dict(**r.row(), name=market.universe[r.symbol].name, signal=r.signal(cfg))
+                for r in rank(market, cfg, day)
+            ]
+            return dict(dataset=market.meta, as_of=day, first=market.days[0], last=market.days[-1],
+                        defensive=is_defensive(market,cfg,day), bond_symbol=BOND, bond_weight=BOND_WEIGHT,
+                        bond_quoted=BOND in market.prices and market.prices[BOND].on(day) is not None,
+                        backtest_end=date.today().isoformat(),
+                        default_start=market.days[max(0, len(market.days)-252)], can_run=local,
+                        weights=cfg["weights"], ratings=ratings)
+
+    @router.get("/portfolio")
+    def portfolio():
+        with model_errors():
+            path = account_path()
+            if not path.exists():
+                return {"account": None, "journal": []}
+            return inspect_account(path, include_journal=True, limit=30)
+
+    @router.post("/paper", dependencies=[Depends(require_local)])
+    def advance(dates: PaperDates):
+        with model_errors():
+            market, cfg = model_inputs()
+            return paper(market, cfg, dates.start.isoformat() if dates.start else None,
+                         dates.through.isoformat(), account_path())
+
+    @router.post("/backtest", dependencies=[Depends(require_local)])
+    def simulate(dates: ReplayDates):
+        with model_errors():
+            market, cfg = model_inputs()
+            report, equity, _, _, _ = replay(market, cfg, dates.start.isoformat(), dates.end.isoformat())
+            return {"report": report, "curve": equity,
+                    "benchmark": cfg["benchmark"], "comparison": cfg["comparison"]}
+
+    if service is not None:
+        live = APIRouter(prefix="/production", dependencies=[Depends(require_local)])
+
+        @live.post("/connect")
+        def connect_live():
+            with model_errors(), service.capital.guard():
+                client, account, _ = service.broker_connection("Production")
+                service.longterm_client, service.longterm_account = client, account
+                service.longterm_preview = None
+                return longterm_live.overview(service, longterm_live.broker_view(service))
+
+        @live.get("/state")
+        def live_state():
+            with model_errors(), service.capital.guard():
+                if not service.longterm_client:
+                    return {"account": None}
+                return longterm_live.overview(service, longterm_live.broker_view(service))
+
+        @live.post("/allocation")
+        def allocate_live(data: LiveAllocation):
+            with model_errors(), service.capital.guard():
+                if not data.account or data.account != service.longterm_account:
+                    raise ValueError("Reconnect and verify the Tastytrade account.")
+                view = longterm_live.broker_view(service)
+                if view["blocked"] or view["pending"]:
+                    raise ValueError("Reconcile working orders and current broker positions before reallocating funds.")
+                service.capital.configure(data.account, data.percent, view)
+                service.longterm_preview = None
+                return longterm_live.overview(service, longterm_live.broker_view(service))
+
+        @live.post("/preview")
+        def preview_live(data: LiveSymbol):
+            with model_errors(), service.capital.guard():
+                market, cfg = model_inputs()
+                return longterm_live.preview(service, market, cfg, data.symbol.strip().upper())
+
+        @live.post("/submit")
+        def submit_live(data: LiveConfirm):
+            with model_errors(), service.capital.guard():
+                market, cfg = model_inputs()
+                return longterm_live.submit(service, market, cfg, data.token, data.phrase)
+
+        @live.post("/rotation")
+        def preview_rotation():
+            with model_errors(), service.capital.guard():
+                market, cfg = model_inputs()
+                return longterm_live.preview(service, market, cfg)
+
+        router.include_router(live)
+    return router
