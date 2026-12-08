@@ -272,7 +272,7 @@ if __name__ == "__main__":
     import uvicorn
     uvicorn.run(app, 
                 host=os.getenv("STOCKTRADER_HOST", "0.0.0.0"),
-                port=int(os.getenv("STOCKTRADER_PORT", "8765")),
+                port=int(os.getenv("STOCKTRADER_PORT", "8000")),
                 timeout_keep_alive=6000,
                 timeout_graceful_shutdown=30,
                 workers=1,
