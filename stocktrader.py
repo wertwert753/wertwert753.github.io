@@ -276,4 +276,5 @@ if __name__ == "__main__":
                 timeout_keep_alive=6000,
                 timeout_graceful_shutdown=30,
                 workers=1,
-                reload=False)
+                reload=False,
+                access_log=False)
