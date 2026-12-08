@@ -721,7 +721,6 @@ class TradingService:
 
                     action = "NO_TRADE"
                     realized_pnl = q * (price - average_price)
-                    print(realized_pnl, symbol)
                     trade_qty = 0.0
 
                     if contrarian_side:

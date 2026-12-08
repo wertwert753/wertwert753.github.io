@@ -16,13 +16,6 @@ import requests
 import pandas as pd
 import requests
 from websockets.asyncio.client import connect
-from tradingview_screener import Query, col
-from collections import defaultdict
-from datetime import datetime, timedelta
-from zoneinfo import ZoneInfo
-from dotenv import load_dotenv
-from pathlib import Path
-
 
 import os
 import time
@@ -30,10 +23,6 @@ import sqlite3
 import requests
 import threading
 import logging
-
-from datetime import datetime, timedelta
-from zoneinfo import ZoneInfo
-from contextlib import closing
 
 logger = logging.getLogger(__name__)
 

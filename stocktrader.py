@@ -11,7 +11,7 @@ from dotenv import load_dotenv
 
 from fastapi import Depends, FastAPI, HTTPException
 from fastapi import Request
-from fastapi.responses import HTMLResponse, JSONResponse
+from fastapi.responses import HTMLResponse, JSONResponse, FileResponse
 from pydantic import BaseModel, Field
 
 from trading_service import TradingService
@@ -37,7 +37,7 @@ async def refresh_worker():
                 await asyncio.to_thread(service.refresh)
         except Exception as exc:
             service.last_error = f"Refresh failed: {exc}"
-        await asyncio.sleep(max(0, 5 - (asyncio.get_running_loop().time() - started)))
+        await asyncio.sleep(max(0, 15 - (asyncio.get_running_loop().time() - started)))
 
 
 async def sentiment_worker():
@@ -130,6 +130,10 @@ def home():
     return HTMLResponse((APP_DIR / "stocktrader.html").read_text(encoding="utf-8"),
                         headers={"Cache-Control": "no-store"})
 
+
+@app.get("/favicon.ico")
+def get_favicon():
+    return FileResponse("favicon.ico")
 
 @app.get("/api/daily-simulator")
 def daily_simulator_state():
