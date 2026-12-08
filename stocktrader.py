@@ -270,6 +270,10 @@ def sentiment(request: SentimentRequest, _local=Depends(is_local_request)):
 
 if __name__ == "__main__":
     import uvicorn
-    uvicorn.run(app, host=os.getenv("STOCKTRADER_HOST", "0.0.0.0"),
-                port=int(os.getenv("STOCKTRADER_PORT", "8765")), timeout_keep_alive=6000,
+    uvicorn.run(app, 
+                host=os.getenv("STOCKTRADER_HOST", "0.0.0.0"),
+                port=int(os.getenv("STOCKTRADER_PORT", "8765")),
+                timeout_keep_alive=6000,
+                timeout_graceful_shutdown=30,
+                workers=1,
                 reload=False)
