@@ -470,7 +470,7 @@ tr:last-child td { border-bottom: 0; }
         <button id="daily-paper-tab" aria-pressed="true" onclick="selectDaily('paper')">Paper</button>
         <button id="daily-live-tab" aria-pressed="false" onclick="selectDaily('live')">Production</button>
     </nav>
-    <p id="daily-paper-desc">$500 starting balance. At 9:00 a.m. Eastern, trending, popular, and recent business headlines identify stocks for research. Up to five equal-sized positions go long on the strongest positive scores and short on the strongest negative scores. Paper positions use fractional shares.
+    <p id="daily-paper-desc">$500 starting balance. At 9:00 a.m. Eastern, trending, popular, and recent business headlines identify stocks for research. Up to five equal-sized positions go long on the strongest positive scores. Paper positions use fractional shares.
     Entries require a fresh trade between 9:30 and 10:00 a.m. Positions settle at session close using the Yahoo daily close when available, or the last saved session price.</p>
     <section id="daily-live-controls" class="panel" hidden>
         <h2>Production account</h2>
@@ -498,8 +498,8 @@ tr:last-child td { border-bottom: 0; }
     <section class="panel"><h2>Position P&amp;L</h2>
     <div id="daily-cards" class="metrics"></div>
     <div style="overflow-x:auto"><table><thead><tr><th>Stock</th><th>Side</th><th>Status</th><th>Shares</th><th>Entry</th><th>Last mark</th><th>Mark time (ET)</th><th>P&amp;L</th><th>Return</th></tr></thead><tbody id="daily-positions"></tbody></table></div></section>
-    <section class="panel"><h2>Sentiment behind the trades</h2>
-    <p class="caption">Average FinBERT score across distinct discovery headlines and recent company news, on a scale of −100 to +100.</p>
+    <section class="panel"><h2>Score behind the News, Earnings, Financials, and Sector Trend</h2>
+    <p class="caption">Average FinBERT, Financials, and Earnings score across distinct discovery headlines and recent company news, on a scale of −100 to +100.</p>
     <table><thead><tr><th>Stock</th><th>Score at selection</th><th>Morning research</th></tr></thead><tbody id="daily-scores"></tbody></table></section>
     </div>
 </section>

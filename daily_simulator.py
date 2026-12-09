@@ -8,6 +8,8 @@ from datetime import datetime, time as wall_time, timedelta
 from zoneinfo import ZoneInfo
 
 import yfinance as yf
+import numpy as np
+import pandas as pd
 
 from article_sentiment import score_articles
 from daily_news import discover_articles
@@ -17,6 +19,117 @@ EASTERN = ZoneInfo("America/New_York")
 STARTING_CASH = 500
 LIMIT = 5
 
+SECTOR_ETFS = {
+    "Technology": "XLK",
+    "Financial Services": "XLF",
+    "Healthcare": "XLV",
+    "Energy": "XLE",
+    "Consumer Cyclical": "XLY",
+    "Consumer Defensive": "XLP",
+    "Industrials": "XLI",
+    "Basic Materials": "XLB",
+    "Utilities": "XLU",
+    "Real Estate": "XLRE",
+    "Communication Services": "XLC"
+}
+
+def sector_trend(symbol, return_details=False):
+
+    stock = yf.Ticker(symbol.upper())
+
+    info = stock.info
+    sector = info.get("sector")
+
+    if not sector:
+        raise ValueError(f"Sector unavailable for {symbol}")
+
+    etf = SECTOR_ETFS.get(sector)
+
+    if not etf:
+        raise ValueError(f"No sector ETF mapped for {sector}")
+
+    data = yf.download(
+        [etf, "SPY"],
+        period="6mo",
+        interval="1d",
+        auto_adjust=True,
+        progress=False
+    )["Close"].dropna()
+
+    sector_prices = data[etf]
+    market_prices = data["SPY"]
+
+    ema20 = sector_prices.ewm(
+        span=20, adjust=False
+    ).mean()
+
+    ema50 = sector_prices.ewm(
+        span=50, adjust=False
+    ).mean()
+
+    ma_trend = (
+        (ema20.iloc[-1] / ema50.iloc[-1]) - 1
+    ) * 100
+
+    momentum = (
+        (sector_prices.iloc[-1] /
+         sector_prices.iloc[-21]) - 1
+    ) * 100
+
+    sector_return = momentum
+
+    market_return = (
+        (market_prices.iloc[-1] /
+         market_prices.iloc[-21]) - 1
+    ) * 100
+
+    relative_strength = sector_return - market_return
+
+    def normalize_score(value, scale):
+        return float(np.clip((value / scale) * 100, -100, 100))
+
+
+    # Individual normalized scores
+    ma_score = normalize_score(ma_trend, 5)
+    momentum_score = normalize_score(momentum, 10)
+    rs_score = normalize_score(relative_strength, 5)
+
+    # Weighted composite score
+    score = (
+        ma_score * 0.40 +
+        momentum_score * 0.30 +
+        rs_score * 0.30
+    )
+
+    # Guarantee range of -100 to +100
+    score = float(np.clip(score, -100, 100))
+
+    score = round(score, 2)
+
+    if return_details:
+        if score >= 60:
+            trend = "Strong Bullish"
+        elif score >= 20:
+            trend = "Bullish"
+        elif score > -20:
+            trend = "Neutral"
+        elif score > -60:
+            trend = "Bearish"
+        else:
+            trend = "Strong Bearish"
+
+        return {
+            "symbol": symbol.upper(),
+            "sector": sector,
+            "sector_etf": etf,
+            "score": round(score, 2),
+            "trend": trend,
+            "ma_trend": round(ma_trend, 2),
+            "momentum": round(momentum, 2),
+            "relative_strength": round(relative_strength, 2)
+        }
+
+    return score
 
 def session(day):
     # NYSE stays open on Dec 31 when Jan 1 falls on Saturday.
@@ -28,6 +141,429 @@ def session(day):
     start = datetime.combine(day, wall_time(9, 30), EASTERN)
     return start, start.replace(hour=13 if early else 16, minute=0)
 
+def earnings_and_financials_score(
+    symbol: str,
+    return_details: bool = False
+):
+    """
+    Fundamental and earnings-only directional model.
+
+    Target: Morning entry to same-day market close.
+    Range: -100 to +100.
+
+    Positive = bullish
+    Negative = bearish
+
+    No technical indicators or candlestick data required.
+    """
+
+    symbol = symbol.upper()
+    ticker = yf.Ticker(symbol)
+
+    def normalize(value, scale):
+
+        try:
+            value = float(value)
+
+            if not np.isfinite(value):
+                return 0.0
+
+            return float(
+                100 * np.tanh(value / scale)
+            )
+
+        except (TypeError, ValueError):
+            return 0.0
+
+    def safe_fetch(function, default):
+
+        try:
+            result = function()
+            return default if result is None else result
+        except Exception:
+            return default
+
+    def surprise(actual, estimate, floor=0.05):
+
+        try:
+            actual = float(actual)
+            estimate = float(estimate)
+
+            return (
+                actual - estimate
+            ) / max(abs(estimate), floor)
+
+        except (TypeError, ValueError):
+            return np.nan
+
+    # ==========================================
+    # 1. RETRIEVE COMPANY DATA
+    # ==========================================
+
+    info = safe_fetch(
+        lambda: ticker.info,
+        {}
+    )
+
+    earnings = safe_fetch(
+        ticker.get_earnings_history,
+        pd.DataFrame()
+    )
+
+    eps_trend = safe_fetch(
+        ticker.get_eps_trend,
+        pd.DataFrame()
+    )
+
+    quarterly_income = safe_fetch(
+        lambda: ticker.quarterly_income_stmt,
+        pd.DataFrame()
+    )
+
+    def metric(key):
+
+        try:
+            return float(info.get(key, np.nan))
+        except (TypeError, ValueError):
+            return np.nan
+
+    # ==========================================
+    # 2. LATEST EARNINGS SURPRISE
+    # ==========================================
+
+    latest_eps_score = 0.0
+    historical_eps_score = 0.0
+    latest_surprise = np.nan
+
+    if (
+        not earnings.empty
+        and {"epsActual", "epsEstimate"}.issubset(
+            earnings.columns
+        )
+    ):
+
+        reports = earnings.dropna(
+            subset=["epsActual", "epsEstimate"]
+        ).sort_index(ascending=False).head(4)
+
+        if not reports.empty:
+
+            surprises = (
+                reports["epsActual"]
+                - reports["epsEstimate"]
+            ) / reports["epsEstimate"].abs().clip(
+                lower=0.05
+            )
+
+            surprises = surprises.clip(-2, 2)
+
+            latest_surprise = float(
+                surprises.iloc[0]
+            )
+
+            latest_eps_score = normalize(
+                latest_surprise,
+                0.15
+            )
+
+            # Estimate the age of the latest quarter.
+            # The quarter date is not necessarily the
+            # actual earnings publication timestamp.
+            try:
+
+                report_date = pd.Timestamp(
+                    reports.index[0]
+                )
+
+                if report_date.tzinfo is None:
+                    report_date = report_date.tz_localize(
+                        "UTC"
+                    )
+
+                now = pd.Timestamp.now(tz="UTC")
+
+                age_days = max(
+                    0,
+                    (now - report_date).total_seconds()
+                    / 86400
+                )
+
+                freshness = np.exp(-age_days / 30)
+
+                latest_eps_score *= freshness
+
+            except Exception:
+                latest_eps_score *= 0.25
+
+            # Historical surprises excluding latest quarter.
+            previous = surprises.iloc[1:]
+
+            if not previous.empty:
+
+                weights = np.array([
+                    0.50, 0.30, 0.20
+                ])[:len(previous)]
+
+                average = np.average(
+                    previous,
+                    weights=weights
+                )
+
+                historical_eps_score = normalize(
+                    average,
+                    0.15
+                )
+
+    # ==========================================
+    # 3. ANALYST EPS ESTIMATE REVISIONS
+    # ==========================================
+
+    revision_scores = []
+
+    if not eps_trend.empty:
+
+        periods = {
+            "0q": 0.40,   # Current quarter
+            "+1q": 0.30,  # Next quarter
+            "0y": 0.20,   # Current year
+            "+1y": 0.10   # Next year
+        }
+
+        revision_periods = {
+            "7daysAgo": 0.60,
+            "30daysAgo": 0.30,
+            "90daysAgo": 0.10
+        }
+
+        for period, period_weight in periods.items():
+
+            if period not in eps_trend.index:
+                continue
+
+            row = eps_trend.loc[period]
+
+            current = row.get(
+                "current", np.nan
+            )
+
+            for column, revision_weight in (
+                revision_periods.items()
+            ):
+
+                previous = row.get(
+                    column, np.nan
+                )
+
+                revision = surprise(
+                    current,
+                    previous
+                )
+
+                if np.isfinite(revision):
+
+                    revision_scores.append((
+                        normalize(revision, 0.10),
+                        period_weight * revision_weight
+                    ))
+
+    if revision_scores:
+
+        revision_score = (
+            sum(s * w for s, w in revision_scores)
+            / sum(w for _, w in revision_scores)
+        )
+
+    else:
+        revision_score = 0.0
+
+    # ==========================================
+    # 4. REVENUE SURPRISE
+    # ==========================================
+
+    revenue_surprise_score = 0.0
+
+    # Use actual versus estimated revenue only
+    # if the data provider supplies both values.
+    if (
+        not earnings.empty
+        and {
+            "revenueActual",
+            "revenueEstimate"
+        }.issubset(earnings.columns)
+    ):
+
+        revenue_reports = earnings.dropna(
+            subset=[
+                "revenueActual",
+                "revenueEstimate"
+            ]
+        ).sort_index(ascending=False)
+
+        if not revenue_reports.empty:
+
+            row = revenue_reports.iloc[0]
+
+            revenue_surprise_score = normalize(
+                surprise(
+                    row["revenueActual"],
+                    row["revenueEstimate"],
+                    floor=1
+                ),
+                0.10
+            )
+
+    # ==========================================
+    # 5. REVENUE GROWTH
+    # ==========================================
+
+    revenue_growth = metric("revenueGrowth")
+
+    if not np.isfinite(revenue_growth):
+
+        if (
+            not quarterly_income.empty
+            and "Total Revenue" in quarterly_income.index
+        ):
+
+            revenue = quarterly_income.loc[
+                "Total Revenue"
+            ].sort_index(ascending=False).dropna()
+
+            if len(revenue) >= 5:
+
+                revenue_growth = surprise(
+                    revenue.iloc[0],
+                    revenue.iloc[4],
+                    floor=1
+                )
+
+    revenue_growth_score = normalize(
+        revenue_growth,
+        0.20
+    )
+
+    # ==========================================
+    # 6. EARNINGS GROWTH
+    # ==========================================
+
+    earnings_growth_score = normalize(
+        metric("earningsGrowth"),
+        0.25
+    )
+
+    # ==========================================
+    # 7. PROFITABILITY
+    # ==========================================
+
+    profit_margin_score = normalize(
+        metric("profitMargins") - 0.10,
+        0.15
+    )
+
+    roe_score = normalize(
+        metric("returnOnEquity") - 0.10,
+        0.15
+    )
+
+    # ==========================================
+    # 8. FREE CASH FLOW YIELD
+    # ==========================================
+
+    market_cap = metric("marketCap")
+    free_cash_flow = metric("freeCashflow")
+
+    fcf_yield = (
+        free_cash_flow / market_cap
+        if market_cap > 0
+        else np.nan
+    )
+
+    cash_flow_score = normalize(
+        fcf_yield - 0.03,
+        0.05
+    )
+
+    # ==========================================
+    # 9. DEBT-TO-EQUITY RATIO
+    # ==========================================
+
+    debt_to_equity = metric("debtToEquity")
+
+    debt_score = normalize(
+        100 - debt_to_equity,
+        100
+    )
+
+    # ==========================================
+    # 10. FINAL DIRECTIONAL SCORE
+    # ==========================================
+
+    components = {
+        "latest_eps_surprise": (
+            latest_eps_score, 0.25
+        ),
+        "analyst_revisions": (
+            revision_score, 0.20
+        ),
+        "historical_earnings": (
+            historical_eps_score, 0.10
+        ),
+        "revenue_surprise": (
+            revenue_surprise_score, 0.15
+        ),
+        "revenue_growth": (
+            revenue_growth_score, 0.08
+        ),
+        "earnings_growth": (
+            earnings_growth_score, 0.08
+        ),
+        "profit_margin": (
+            profit_margin_score, 0.04
+        ),
+        "free_cash_flow": (
+            cash_flow_score, 0.04
+        ),
+        "return_on_equity": (
+            roe_score, 0.03
+        ),
+        "debt_to_equity": (
+            debt_score, 0.03
+        )
+    }
+
+    if not info and earnings.empty and eps_trend.empty:
+        raise ValueError(
+            f"No financial data available for {symbol}"
+        )
+
+    score = sum(
+        value * weight
+        for value, weight in components.values()
+    )
+
+    score = round(
+        float(np.clip(score, -100, 100)),
+        2
+    )
+
+    if return_details:
+
+        return {
+            "symbol": symbol,
+            "score": score,
+            "direction": (
+                "BUY" if score > 0
+                else "SELL" if score < 0
+                else "FLAT"
+            ),
+            "components": {
+                name: round(value, 2)
+                for name, (value, weight)
+                in components.items()
+            }
+        }
+
+    return score
 
 def research():
     articles, coverage = discover_articles()
@@ -40,20 +576,24 @@ def research():
         groups.setdefault(article["symbol"], []).append(item)
     ranks = []
     for symbol, items in groups.items():
-        score = sum(i["score"] for i in items) / len(items)
+        score = .3*(sum(i["score"] for i in items) / len(items))
+        score += .45*earnings_and_financials_score(symbol)
+        score += .25*sector_trend(symbol)
         if score:
             ranks.append(dict(symbol=symbol, score=score, articles=items,
                               side="Long" if score > 0 else "Short"))
     ranks.sort(key=lambda r: (-abs(r["score"]), -len(r["articles"]), r["symbol"]))
     # Reserve two slots on each side when both tails have enough candidates.
     selected = []
-    for side in ("Long", "Short"):
-        selected.extend([r for r in ranks if r["side"] == side][:LIMIT // 2])
-    chosen = {r["symbol"] for r in selected}
-    selected.extend([r for r in ranks if r["symbol"] not in chosen][:LIMIT-len(selected)])
+
+    #replace longs and shorts with just long due to tastytrade permissions
+    #for side in ("Long", "Short"):
+    #    selected.extend([r for r in ranks if r["side"] == side][:LIMIT // 2])
+    #chosen = {r["symbol"] for r in selected}
+    #selected.extend([r for r in ranks if r["symbol"] not in chosen][:LIMIT-len(selected)])
+    selected.extend([r for r in ranks if r["side"] == "Long"][:LIMIT])
     selected_symbols = {r["symbol"] for r in selected}
     return [r for r in ranks if r["symbol"] in selected_symbols], f"Scored {len(unique)} headlines across {len(groups)} stocks. {coverage}"
-
 
 class DailySimulator:
     def __init__(self, path):
