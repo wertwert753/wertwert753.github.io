@@ -575,10 +575,20 @@ def research():
         item.update(scores[article["article_id"]])
         groups.setdefault(article["symbol"], []).append(item)
     ranks = []
+    note_append = "Error Scoring "
     for symbol, items in groups.items():
         score = .3*(sum(i["score"] for i in items) / len(items))
-        score += .45*earnings_and_financials_score(symbol)
-        score += .25*sector_trend(symbol)
+        try:
+            score += .45*earnings_and_financials_score(symbol)
+        except:
+            score += 0
+            note_append += f"{symbol} "
+        try:
+            score += .25*sector_trend(symbol)
+        except:
+            score += 0
+            note_append += f"{symbol} " if symbol not in note_append else ""
+
         if score:
             ranks.append(dict(symbol=symbol, score=score, articles=items,
                               side="Long" if score > 0 else "Short"))
@@ -593,7 +603,7 @@ def research():
     #selected.extend([r for r in ranks if r["symbol"] not in chosen][:LIMIT-len(selected)])
     selected.extend([r for r in ranks if r["side"] == "Long"][:LIMIT])
     selected_symbols = {r["symbol"] for r in selected}
-    return [r for r in ranks if r["symbol"] in selected_symbols], f"Scored {len(unique)} headlines across {len(groups)} stocks. {coverage}"
+    return [r for r in ranks if r["symbol"] in selected_symbols], f"Scored {len(unique)} headlines across {len(groups)} stocks. {coverage} " + note_append
 
 class DailySimulator:
     def __init__(self, path):

@@ -152,7 +152,7 @@ class TastytradeClient:
         return self._request("DELETE", f"/accounts/{account_number}/orders/{order_id}")
 
     @staticmethod
-    def build_equity_order(symbol, action, quantity, limit_price, source="StockTrader",
+    def build_equity_order(symbol, action, quantity, limit_price, stop_loss=None, source="StockTrader",
                            allow_fractional=False):
         symbol = str(symbol).strip().upper()
         if not re.fullmatch(r"[A-Z0-9]{1,6}(?:[./-][A-Z0-9]{1,2})?", symbol):
@@ -185,6 +185,19 @@ class TastytradeClient:
                 "action": action,
             }],
         }
+        if stop_loss is not None:
+            if action == "Buy to Open":
+                stop_quote = float(limit_price - stop_loss)
+            elif action == "Sell to Open":
+                stop_quote = float(limit_price + stop_loss)
+            if action == "Buy to Open" or action == "Sell to Open":
+                order_type = order["order-type"]
+                if order_type == "Notional Market":
+                    order["order-type"] = "Stop"
+                    order["stop-trigger"] = f"{stop_quote}"
+                elif order_type == "Limit":
+                    order["order-type"] = "Stop Limit"
+                    order["stop-trigger"] = f"{stop_quote}"
         if fractional_notional:
             order["value"] = f"{quantity * float(limit_price):.2f}"
             order["value-effect"] = "Credit" if action in ("Sell to Close", "Sell to Open") else "Debit"

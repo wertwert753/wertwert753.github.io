@@ -109,7 +109,7 @@ class TradingService:
             "amplitude": 2, "channel_deviation": 2.0, "initial_capital": 500.0,
             "sim_allocation_pct": 20, "allocation_pct": 5,
             "max_portfolio_pct": 50, "max_order_notional": 100.0,
-            "max_gap_pct": 0.5, "daily_loss_pct": 2.0,
+            "max_gap_pct": 0.5, "daily_loss_pct": 2.0, "stop_loss": .01,
             "symbols": [], "periods": {"1s": ["1m", "5m", "7d"], "5s": ["1m", "5m", "15m", "7d"],
                        "15s": ["5m", "15m", "30m", "1h", "7d"], "1m": ["7d"], "5m": ["5d", "30d", "60d"],
                        "15m": ["5d", "30d", "60d"], "30m": ["5d", "30d", "60d"],
@@ -690,7 +690,7 @@ class TradingService:
                         (key, symbol),
                     ).fetchone()
                     q, average_price, last_price = map(float, position) if position else (0.0, 0.0, 0.0)
-                    stop_loss = .05
+                    stop_loss = self.settings["stop_loss"]
 
                     # Use the latest completed HalfTrend reversal to close an
                     # existing position, even when the current bar signal is HOLD.
@@ -774,8 +774,16 @@ class TradingService:
                                 """,
                                 (key, symbol, signed_qty, price, price, now.isoformat()),
                             )
+                    elif (realized_pnl < -stop_loss):
+                        realized_pnl = q * (price - average_price)
+                        action = "SIM_CLOSE_LONG" if q > 0 else "SIM_CLOSE_SHORT"
+                        trade_qty = abs(q)
+                        db.execute(
+                            "DELETE FROM sandbox_sim_positions WHERE account_key=? AND symbol=?",
+                            (key, symbol),
+                        )
                     # TODO: check whether stop loss works as intended
-                    elif (q > 0 and side == "SELL") or (q < 0 and side == "BUY") or (realized_pnl < -stop_loss):
+                    elif (realized_pnl < -stop_loss) or (q > 0 and side == "SELL") or (q < 0 and side == "BUY"):
                         realized_pnl = q * (price - average_price)
                         action = "SIM_CLOSE_LONG" if q > 0 else "SIM_CLOSE_SHORT"
                         trade_qty = abs(q)
@@ -1127,6 +1135,7 @@ class TradingService:
                             action,
                             round(qty, 4),
                             mark,
+                            stop_loss=self.settings["stop_loss"],
                             source="StockTrader/EOD",
                             allow_fractional=True
                         )
@@ -1141,6 +1150,7 @@ class TradingService:
                             symbol,
                             action,
                             int(qty),
+                            stop_loss=self.settings["stop_loss"],
                             source="StockTrader/EOD"
                         )
 

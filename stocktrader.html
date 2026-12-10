@@ -671,7 +671,8 @@ const definitions = [
     ["max_portfolio_pct","Maximum exposure (%)","number",10,100,50],
     ["max_order_notional","Maximum order ($)","number",25,10000,100],
     ["max_gap_pct","Maximum last-trade gap (%)","number",.1,5,.5],
-    ["daily_loss_pct","Daily loss limit (%)","number",.5,10,2]
+    ["daily_loss_pct","Daily loss limit (%)","number",.5,10,2],
+    ["stop_loss", "Stop Loss ($)", "number",0,100,.01]
 ];
 
 function buildControls() {
