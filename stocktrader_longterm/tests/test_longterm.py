@@ -13,7 +13,7 @@ from unittest.mock import patch
 from stocktrader_longterm.data import Company, Market, ROOT, Series, settings
 from stocktrader_longterm.engine import Account, allocation, execute, performance, session, trade
 from stocktrader_longterm.model import fundamental, headline_score, latest_halftrend, news_score, rank, snapshot
-from stocktrader_longterm.defense import BOND, is_defensive
+from stocktrader_longterm.defense import BOND, benchmark_risk, is_defensive
 from stocktrader_longterm.runner import backtest, inspect_account, paper
 
 
@@ -92,15 +92,38 @@ class ResearchTests(unittest.TestCase):
                 clipped[key] = Series(zip(series.days[:n], series.values[:n]))
             setattr(cutoff, table, clipped)
         self.assertEqual(rank(self.market, self.cfg, day), rank(cutoff, self.cfg, day))
+        self.assertEqual(benchmark_risk(self.market, self.cfg, day), benchmark_risk(cutoff, self.cfg, day))
+        full_account, clipped_account = Account(100000), Account(100000)
+        for session_day in self.market.days:
+            if session_day > day:
+                break
+            self.assertEqual(session(full_account, self.market, self.cfg, session_day),
+                             session(clipped_account, cutoff, self.cfg, session_day))
+        self.assertEqual(full_account, clipped_account)
+
+    def test_risk_forecasts_can_trigger_rotation_before_twenty_percent_drawdown(self):
+        market = copy.copy(self.market)
+        market.prices = dict(market.prices)
+        # Persistent volatile swings followed by selling, within the legacy drawdown limit.
+        closes = [100., 103.] * 125 + [99., 96., 93., 90.]
+        days = market.days[:len(closes)]
+        market.prices[self.cfg["benchmark"]] = Series((d, (p, p)) for d, p in zip(days, closes))
+        self.assertIsNone(benchmark_risk(market, self.cfg, days[251]).downside_20d)
+        risk = benchmark_risk(market, self.cfg, days[-1])
+        self.assertGreaterEqual(risk.annualized_volatility, .20)
+        self.assertGreaterEqual(risk.downside_20d, .06)
+        self.assertGreaterEqual(risk.next_stress_probability, .65)
+        self.assertTrue(risk.defensive)
 
     def test_halftrend_changes_next_open_purchase_through_combined_rank(self):
         day = "2024-05-01"
+        cfg = dict(self.cfg, halftrend_share_of_trend=.20)
         totals = []
         for side in ("SELL", "BUY"):
             with patch("stocktrader_longterm.model.latest_halftrend", return_value=(side, day)):
-                totals.append(rank(self.market, self.cfg, day)[0].total)
+                totals.append(rank(self.market, cfg, day)[0].total)
         self.assertAlmostEqual(totals[1] - totals[0], 5)
-        cfg = dict(self.cfg, entry_score=sum(totals) / 2)
+        cfg["entry_score"] = sum(totals) / 2
         for side in ("SELL", "BUY"):
             with patch("stocktrader_longterm.model.latest_halftrend", return_value=(side, day)):
                 account = Account(cfg["initial_cash"])

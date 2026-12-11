@@ -9,7 +9,7 @@ from datetime import date
 from statistics import fmean, stdev
 
 from .data import FACTORS
-from .defense import BOND, BOND_WEIGHT, is_defensive
+from .defense import BOND, BOND_WEIGHT, benchmark_risk
 from .model import rank
 
 
@@ -166,7 +166,8 @@ def session(account, market, cfg, day):
         raise ValueError("sessions must advance in time")
     fills, notices = execute(account, market, cfg, day)
     ratings = rank(market, cfg, day)
-    defensive = is_defensive(market, cfg, day)
+    risk = benchmark_risk(market, cfg, day)
+    defensive = risk.defensive
     transition = defensive != account.defensive
     account.defensive = defensive
     for r in ratings:
@@ -196,7 +197,9 @@ def session(account, market, cfg, day):
     stale = sorted(s for s in account.positions if market.prices[s].on(day) is None)
     equity = dict(date=day, equity=nav, cash=account.cash, holdings=len(account.positions),
                   stale_marks=",".join(stale), benchmark=market.prices[cfg["benchmark"]].on(day)[1],
-                  comparison=market.prices[cfg["comparison"]].on(day)[1])
+                  comparison=market.prices[cfg["comparison"]].on(day)[1],
+                  defensive=defensive, annualized_volatility=risk.annualized_volatility,
+                  downside_20d=risk.downside_20d, next_stress_probability=risk.next_stress_probability)
     decisions = [dict(date=day, symbol=r.symbol, score=r.total, status=r.status, signal=r.signal(cfg),
                       halftrend_signal=r.halftrend_signal, halftrend_on=r.halftrend_on,
                       **{k: getattr(r, k) for k in FACTORS},

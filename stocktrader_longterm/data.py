@@ -14,6 +14,13 @@ from .defense import BOND
 
 
 ROOT = Path(__file__).resolve().parent
+HISTORY = ROOT / "historical"
+
+
+def default_backtest_data():
+    return HISTORY if (HISTORY / "dataset.json").is_file() else ROOT / "sample"
+
+
 FACTORS = ("trend", "fundamentals", "macro", "news", "leadership")
 FUND = "revenue_yoy eps_yoy fcf_yoy operating_margin roic forward_pe surprise guidance debt_equity capex_sales dilution".split()
 MACRO = "gdp_growth inflation policy_rate_change yield_spread unemployment_change pmi".split()

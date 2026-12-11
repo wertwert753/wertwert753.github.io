@@ -44,6 +44,10 @@ The horizon targets, portfolio limits, and review cadence follow the recovered m
 
 The global benchmark also sets the portfolio's defensive allocation. After 252 sessions, a close 20% or more below the trailing 252-session high and below the 200-session average triggers stock exits at the next available open. After the exits fill, the target is 90% SGOV (short-term US Treasury ETF) and 10% cash, subject to fees and whole shares. This portfolio-level rule overrides ordinary equity holding periods and stock/sector caps. Equity selection resumes when the benchmark closes within 10% of its trailing high and at or above the 200-session average. Rankings still show each company's factor score during defensive periods.
 
+The benchmark can also trigger a defensive rotation before a 20% drawdown. After 252 daily returns, a close below the 200-session average triggers the rotation when all three forecasts cross their thresholds. The next-session GARCH volatility must reach 20% annualized, the estimated 20-session downside must reach 6%, and the probability of a stressed next session must reach 65%. Recovery follows the existing price rule.
+
+The backtest records all three forecasts as decimals in `equity.csv`. The downside estimate uses the fifth percentile of 512 simulated returns, each built from four five-session blocks sampled from the trailing year. The GARCH coefficients, two-state Gaussian regime parameters, and trading thresholds are fixed modeling assumptions.
+
 Supply SGOV bars in `prices.csv`. The bundled ETF quotes are fictional and the simulator does not credit cash distributions. A missing ETF quote postpones the purchase. Audit the transitions in `decisions.csv` and `trades.csv`; the summary includes the number of defensive ETF fills.
 
 Each pillar has a 0–100 scale. The composite is the sum of score × configured weight. Live decisions use full precision. Displayed scores are rounded.

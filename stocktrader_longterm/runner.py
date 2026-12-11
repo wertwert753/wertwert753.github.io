@@ -71,7 +71,8 @@ def backtest(market, cfg, start, end, out):
     with tempfile.TemporaryDirectory(dir=out.parent) as stage:
         staged = Path(stage) / "report"
         staged.mkdir()
-        for name, columns, records in (("equity", EQUITY, equity), ("trades", FILLS, fills),
+        risk_columns = ["defensive", "annualized_volatility", "downside_20d", "next_stress_probability"]
+        for name, columns, records in (("equity", EQUITY + risk_columns, equity), ("trades", FILLS, fills),
                                        ("decisions", [*DECISIONS, "halftrend_signal", "halftrend_on"], decisions)):
             csv_out(staged / (name + ".csv"), columns, records)
         for name, payload in (("summary", report), ("config", cfg), ("ending_account", asdict(account))):

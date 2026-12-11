@@ -5,7 +5,7 @@ import sqlite3
 from datetime import datetime
 from pathlib import Path
 
-from .data import Market, ROOT, settings
+from .data import Market, ROOT, default_backtest_data, settings
 from .model import rank
 from .defense import BOND, BOND_WEIGHT, is_defensive
 from .runner import backtest, inspect_account, paper
@@ -15,7 +15,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(prog="python -m stocktrader_longterm",
                                      description="Long-term stock research and local paper simulation")
     parser.add_argument("--config", type=Path, default=ROOT/"config.json")
-    parser.add_argument("--data", type=Path, default=ROOT/"sample")
+    parser.add_argument("--data", type=Path)
     sub = parser.add_subparsers(dest="command", required=True)
     ranking = sub.add_parser("rank", help="rank the configured universe at a session close")
     ranking.add_argument("--as-of", metavar="YYYY-MM-DD")
@@ -41,7 +41,8 @@ def main(argv=None):
             result = inspect_account(args.account, args.command == "journal", getattr(args, "limit", 20))
         else:
             cfg = settings(args.config)
-            market = Market(args.data, cfg)
+            default_data = default_backtest_data() if args.command == "backtest" else ROOT / "sample"
+            market = Market(args.data or default_data, cfg)
             if args.command == "rank":
                 day = market.session_on_or_before(args.as_of)
                 ratings = rank(market, cfg, day)[:args.limit]

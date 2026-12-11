@@ -11,7 +11,7 @@ import requests
 import longterm_live
 from tastytrade_client_orders import TastytradeAPIError
 
-from stocktrader_longterm.data import Market, ROOT, settings
+from stocktrader_longterm.data import HISTORY, Market, ROOT, default_backtest_data, settings
 from stocktrader_longterm.model import rank
 from stocktrader_longterm.defense import BOND, BOND_WEIGHT, is_defensive
 from stocktrader_longterm.runner import inspect_account, paper, replay
@@ -41,9 +41,10 @@ class LiveConfirm(BaseModel):
     phrase: str
 
 
-def model_inputs():
+def model_inputs(backtest=False):
     cfg = settings(os.getenv("STOCKTRADER_LONGTERM_CONFIG", ROOT / "config.json"))
-    market = Market(os.getenv("STOCKTRADER_LONGTERM_DATA", ROOT / "sample"), cfg)
+    default = default_backtest_data() if backtest else ROOT / "sample"
+    market = Market(os.getenv("STOCKTRADER_LONGTERM_DATA", default), cfg)
     return market, cfg
 
 
@@ -78,6 +79,8 @@ def longterm_router(local_access, service=None):
             return dict(dataset=market.meta, as_of=day, first=market.days[0], last=market.days[-1],
                         defensive=is_defensive(market,cfg,day), bond_symbol=BOND, bond_weight=BOND_WEIGHT,
                         bond_quoted=BOND in market.prices and market.prices[BOND].on(day) is not None,
+                        historical_backtest=(not os.getenv("STOCKTRADER_LONGTERM_DATA")
+                                             and default_backtest_data() == HISTORY),
                         backtest_end=date.today().isoformat(),
                         default_start=market.days[max(0, len(market.days)-252)], can_run=local,
                         weights=cfg["weights"], ratings=ratings)
@@ -100,7 +103,7 @@ def longterm_router(local_access, service=None):
     @router.post("/backtest", dependencies=[Depends(require_local)])
     def simulate(dates: ReplayDates):
         with model_errors():
-            market, cfg = model_inputs()
+            market, cfg = model_inputs(backtest=True)
             report, equity, _, _, _ = replay(market, cfg, dates.start.isoformat(), dates.end.isoformat())
             return {"report": report, "curve": equity,
                     "benchmark": cfg["benchmark"], "comparison": cfg["comparison"]}

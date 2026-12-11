@@ -1005,11 +1005,20 @@ async function loadLongTerm(asOf) {
         $("lt-symbol-options").replaceChildren(new Option(d.bond_symbol, d.bond_symbol), ...d.ratings.map(r => new Option(r.symbol, r.symbol)));
         for (const id of ["lt-as-of", "lt-paper-start", "lt-through", "lt-start", "lt-end"]) {
             const input = $(id);
+            if (d.historical_backtest && ["lt-start", "lt-end"].includes(id)) {
+                input.min = "2010-01-04";
+                input.max = d.backtest_end;
+                if (first) input.value = id === "lt-start" ? input.min : input.max;
+                continue;
+            }
             input.min = d.first;
             input.max = id === "lt-end" ? d.backtest_end : d.last;
             if (first) input.value = ["lt-paper-start", "lt-start"].includes(id) ? d.default_start : input.max;
         }
         $("lt-as-of").value = d.as_of;
+        if (first) $("lt-replay-note").textContent = d.historical_backtest
+            ? "Yahoo Finance adjusted daily prices. Historical company and macro inputs are unavailable."
+            : d.dataset.name;
         const rows = d.ratings.map(r => ({
             Symbol:r.symbol, Company:r.name, Score:ltNumber(r.total), Signal:r.signal.replaceAll("_"," "),
             Trend:ltNumber(r.trend), "Daily HalfTrend":r.halftrend_signal ?? "—",
