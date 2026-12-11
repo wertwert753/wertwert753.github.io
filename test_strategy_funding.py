@@ -111,7 +111,7 @@ class FundingTests(unittest.TestCase):
 
     def order(self):
         p = preview(self.svc, self.market, self.cfg, "NVDA")
-        result = submit(self.svc, self.market, self.cfg, p["token"], "ENABLE LIVE TRADING")
+        result = submit(self.svc, self.market, self.cfg, p["token"])
         return self.b.orders[result["external_id"]]
 
     def test_longterm_entry_uses_whole_shares_without_stop(self):
@@ -138,11 +138,11 @@ class FundingTests(unittest.TestCase):
         self.assertEqual((v["longterm_available"], v["intraday_available"]), (2000,8000))
         p = preview(self.svc,self.market,self.cfg,"NVDA")
         with self.assertRaises(ValueError):
-            submit(self.svc,self.market,self.cfg,p["token"],"")
+            submit(self.svc,self.market,self.cfg,"invalid-preview-token")
         self.assertFalse(self.b.orders)
-        submit(self.svc,self.market,self.cfg,p["token"],"ENABLE LIVE TRADING")
+        submit(self.svc,self.market,self.cfg,p["token"])
         with self.assertRaises(ValueError):
-            submit(self.svc,self.market,self.cfg,p["token"],"ENABLE LIVE TRADING")
+            submit(self.svc,self.market,self.cfg,p["token"])
         self.assertEqual(len(self.b.orders),1)
         self.assertEqual(self.view()["reserved"],80.)
         self.assertIn("NVDA",self.view()["protected"])
@@ -170,7 +170,7 @@ class FundingTests(unittest.TestCase):
     def test_timeout_holds_symbol_and_cash_across_restarts(self):
         p = preview(self.svc,self.market,self.cfg,"NVDA")
         with patch.object(self.b,"submit_order",side_effect=TimeoutError), self.assertRaises(TimeoutError):
-            submit(self.svc,self.market,self.cfg,p["token"],"ENABLE LIVE TRADING")
+            submit(self.svc,self.market,self.cfg,p["token"])
         self.svc.capital=CapitalBook(self.path)
         v=self.view()
         self.assertEqual(v["reserved"],80)
@@ -210,7 +210,7 @@ class FundingTests(unittest.TestCase):
     def test_confirmed_rejection_releases_all_funds(self):
         p=preview(self.svc,self.market,self.cfg,"NVDA")
         with patch.object(self.b,"submit_order",side_effect=OrderRejected("rejected")), self.assertRaises(OrderRejected):
-            submit(self.svc,self.market,self.cfg,p["token"],"ENABLE LIVE TRADING")
+            submit(self.svc,self.market,self.cfg,p["token"])
         v=self.view()
         self.assertEqual(v["reserved"],0)
         self.assertEqual(v["longterm_available"],2000)
@@ -233,7 +233,7 @@ class FundingTests(unittest.TestCase):
             sale = response.json()
         self.assertEqual(len(self.b.orders), 1)
         self.assertEqual((sale["symbol"],sale["action"],sale["quantity"]),("NVDA","Sell to Close",4))
-        result = submit(self.svc,self.market,self.cfg,sale["token"],"ENABLE LIVE TRADING")
+        result = submit(self.svc,self.market,self.cfg,sale["token"])
         with self.assertRaises(ValueError):
             preview(self.svc,self.market,self.cfg,"SGOV")
         self.b.orders[result["external_id"]]["status"]="Filled"
@@ -242,7 +242,7 @@ class FundingTests(unittest.TestCase):
         self.b.positions=[]
         bond=preview(self.svc,self.market,self.cfg)
         self.assertEqual((bond["symbol"],bond["action"],bond["notional"]),("SGOV","Buy to Open",1800.))
-        result=submit(self.svc,self.market,self.cfg,bond["token"],"ENABLE LIVE TRADING")
+        result=submit(self.svc,self.market,self.cfg,bond["token"])
         self.assertEqual(self.view()["reserved"],1800)
         self.assertEqual(self.view()["intraday_available"],8000)
         self.b.orders[result["external_id"]]["status"]="Filled"
@@ -293,10 +293,10 @@ class FundingTests(unittest.TestCase):
             p=api.post(prefix+"preview",json={"symbol":"NVDA"}).json()
             self.assertEqual(p["quantity"],2)
             local=False
-            result=api.post(prefix+"submit",json={"phrase":"ENABLE LIVE TRADING","token":p["token"]})
+            result=api.post(prefix+"submit",json={"token":p["token"]})
             self.assertEqual(result.status_code,403)
             local=True
-            api.post(prefix+"submit",json={"phrase":"ENABLE LIVE TRADING","token":p["token"]}).raise_for_status()
+            api.post(prefix+"submit",json={"token":p["token"]}).raise_for_status()
             self.assertEqual(api.get(prefix+"state").json()["reserved"],40)
         self.assertEqual(self.svc.settings["environment"],"Sandbox")
         self.assertIsNone(self.svc.client)

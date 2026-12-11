@@ -186,6 +186,8 @@ class TradingService:
                 if not math.isfinite(distance) or distance < 0.01:
                     raise ValueError("Stop loss must be at least $0.01 per share.")
                 values = dict(values, stop_loss=distance)
+            if values.get("environment", self.settings["environment"]) not in {"Production", "Sandbox"}:
+                raise ValueError("Unknown trading environment.")
             if "environment" in values and values["environment"] != self.settings["environment"]:
                 self.auto_enabled = False
             if values.get("interval", self.settings["interval"]) not in INTERVAL_SECONDS:
@@ -393,18 +395,13 @@ class TradingService:
                 messages.append(f"{symbol}: {exc}")
         return messages or ["No matching intraday positions."]
 
-    def automate(self, action, arm=False, production_ack=False, live_phrase=""):
+    def ensure_automation(self):
         with self.lock:
-            if action == "stop":
-                self.auto_enabled = False
-                return
-            if action != "start":
-                raise ValueError("Unknown automation action.")
-            production = self.settings["environment"] == "Production"
-            if not arm or (production and (not production_ack or live_phrase != "ENABLE LIVE TRADING")):
-                raise PermissionError("Start requires the automatic-orders acknowledgement and, for Production, the live-trading confirmation.")
-            if not self.client or self.environment != self.settings["environment"] or not self.account_number:
-                raise RuntimeError("Connect to an account in the selected environment before starting automation.")
+            environment = self.settings["environment"]
+            if environment not in {"Sandbox", "Production"}:
+                raise ValueError("Unknown trading environment.")
+            if self.environment != environment or (environment == "Production" and not self.client):
+                self.connect(environment)
             self.auto_enabled = True
 
     def in_beginning_window(self,now_pt=None):

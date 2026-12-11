@@ -10,19 +10,19 @@ Install the requirements from the project directory.
 python -m pip install -r requirements.txt
 ```
 
-Set `FINNHUB_API_KEY` in the environment or in `finnhub.env` beside `stocktrader.py`. To connect a Production brokerage account, set `TASTYTRADE_PROD_CLIENT_SECRET`, `TASTYTRADE_PROD_REFRESH_TOKEN`, and optionally `TASTYTRADE_PROD_CLIENT_ID` in the environment or `tastytrade.env`.
+Set `FINNHUB_API_KEY` in the environment or in `finnhub.env` beside `app.py`. To connect a Production brokerage account, set `TASTYTRADE_PROD_CLIENT_SECRET`, `TASTYTRADE_PROD_REFRESH_TOKEN`, and optionally `TASTYTRADE_PROD_CLIENT_ID` in the environment or `tastytrade.env`.
 
 ```powershell
-python stocktrader.py
+python app.py
 ```
 
-Open `http://127.0.0.1:8765` for full controls on the host computer. The service listens on all interfaces by default. Other devices on the trusted local network can view the dashboard and run long-term backtests. Set `STOCKTRADER_HOST` or `STOCKTRADER_PORT` to change the listener.
+Sign in with the same dashboard password from any device. Set `STOCKTRADER_PASSWORD` in the service environment or in a private `dashboard.env` next to `app.py`. Running `python app.py` prompts for a password when none is configured. Use HTTPS for remote access. Sessions expire after 12 hours or a server restart.
 
 ## Long-term investing
 
 The **Long-Term** tab opens the five-factor investment model. **Rankings** scores the global universe at a selected close. **Paper portfolio** creates or advances the same simulated account used by the long-term CLI and displays its holdings and recent fills. **Backtest** compares a date range with both configured benchmarks. Running a backtest leaves the paper account untouched. The bundled dataset is synthetic, and the tab displays its name and last available date.
 
-In either dashboard environment, local and remote users can run backtests and inspect rankings and the paper portfolio. Advancing the paper account requires host access. To use your own dated inputs, set `STOCKTRADER_LONGTERM_DATA`, `STOCKTRADER_LONGTERM_CONFIG`, or `STOCKTRADER_LONGTERM_ACCOUNT` before starting StockTrader. By default the account is `stocktrader_longterm/output/paper.sqlite3`. The [long-term model guide](stocktrader_longterm/README.md) describes the input formats and scoring rules.
+In either dashboard environment, local and remote users can run backtests and inspect rankings and the paper portfolio. Signed-in users can also advance the paper account. To use your own dated inputs, set `STOCKTRADER_LONGTERM_DATA`, `STOCKTRADER_LONGTERM_CONFIG`, or `STOCKTRADER_LONGTERM_ACCOUNT` before starting StockTrader. By default the account is `stocktrader_longterm/output/paper.sqlite3`. The [long-term model guide](stocktrader_longterm/README.md) describes the input formats and scoring rules.
 
 ### Separate strategy funds
 
@@ -33,12 +33,12 @@ In **Long-Term → Production**, choose **Preview next bond rotation order**. Co
 | Mode | Capital and execution |
 | --- | --- |
 | Long-Term → Paper portfolio | Uses the long-term configuration's `initial_cash` and its own paper SQLite ledger. Paper fills and capital changes in intraday Sandbox are independent. |
-| Long-Term → Production | Connects to Tastytrade independently of the intraday environment. Starts with a 0% allocation. On the host, connect, verify the displayed account number, enter a percentage below 100%, and save it. |
+| Long-Term → Production | Connects to Tastytrade independently of the intraday environment. Starts with a 0% allocation. After signing in, verify the displayed account number, enter a percentage below 100%, and save it. |
 | Intraday → Production | Uses the remaining capital in that brokerage account. Long-term holdings and outstanding orders are excluded from intraday sizing, signal exits, and end-of-day closeout. |
 
 The percentage applies to broker net liquidation equity. For example, a 20% allocation on a $10,000 cash account funds long-term trading with $2,000 and leaves $8,000 for intraday. Increases require available broker cash. Long-term buys must fit both the current percentage ceiling and the strategy's own remaining cash after working buys and estimated fees. Gains and losses accrue to the strategy. Saving the same percentage after a loss does not replenish it from intraday. Lowering the cap stops excess purchases immediately. To release capital tied up in shares, preview the model's reductions, submit the desired sales, then save the lower allocation again after fills settle.
 
-The live tab uses reviewed model orders, one symbol at a time. Supply actual USD historical inputs using `STOCKTRADER_LONGTERM_DATA` and set `"live_eligible": true` in that dataset's `dataset.json`. Keep the data current through the most recent completed session. The bundled synthetic sample is for rankings, paper trading and backtests. Choose a symbol and preview its target adjustment. The preview shows the account, action, whole shares, day limit at the signal close, estimated fees and maximum notional. Type `ENABLE LIVE TRADING` and submit within two minutes. Tastytrade determines whether a limit order fills.
+The live tab uses reviewed model orders, one symbol at a time. Supply actual USD historical inputs using `STOCKTRADER_LONGTERM_DATA` and set `"live_eligible": true` in that dataset's `dataset.json`. Keep the data current through the most recent completed session. The bundled synthetic sample is for rankings, paper trading and backtests. Choose a symbol and preview its target adjustment. The preview shows the account, action, whole shares, day limit at the signal close, estimated fees and maximum notional. Review the preview and submit within two minutes. Tastytrade determines whether a limit order fills.
 
 The application persists strategy funding, order identifiers, fills and reservations per brokerage account in the dashboard database. A symbol with an existing intraday or outside holding cannot be acquired by Long-Term. Refresh balances to reconcile partial fills, cancellations and completed sales. An uncertain submission stays reserved until the broker record can be identified. Missing marks or mismatched holdings suspend new exposure. Keep the dashboard database when moving the application. Broker-level dividends, corporate actions and externally initiated trades may require reconciliation. The percentage is enforced by this application within the shared brokerage account.
 
@@ -60,7 +60,7 @@ The dashboard displays connection status, symbols still awaiting trades, and pro
 
 Sandbox runs a local virtual portfolio with configurable starting equity and allocation. Finnhub trade prices provide simulated fills and marks. The ledger persists across restarts. A reversal closes the opposing position. The simulator also supports manual closeout and a pre-close window beginning at 12:45 p.m. Pacific on weekdays.
 
-Production market data starts before the broker connects. **Connect account** loads balances and holdings. New automated entries require the acknowledgement controls and the exact phrase `ENABLE LIVE TRADING`. Production uses a fresh Finnhub ask for buys and bid for sells when the key has bid/ask access. A recent streamed trade supplies the reference when a fresh bid/ask is unavailable. The maximum price gap, buying power, exposure caps, order cap, and daily loss checks still apply. Tastytrade dry-runs orders before submission. Closing a contrarian position and the existing pre-close logic can run while new entries are disabled.
+Automation starts with the server. Intraday starts in Sandbox by default. Set `STOCKTRADER_ENVIRONMENT=Production` for live intraday startup. Production modules automatically connect with the configured tastytrade credentials. Daily Trader uses its saved dollar reserve, and a positive reserve enables live entries. Long-Term connects automatically and submits reviewed orders from its configured allocation.
 
 StockTrader measures Production equity from broker balances and logs confirmed position changes from fills or reconciled holdings. Sandbox and Production position events appear in `stocktrader-positions.log` beside the database. To watch the log in PowerShell, run `Get-Content .\stocktrader-positions.log -Tail 20 -Wait`.
 

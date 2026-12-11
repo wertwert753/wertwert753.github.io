@@ -14,6 +14,7 @@ class DailyProduction:
         self.service, self.paper = service, paper
         self.book = service.capital
         self.client = self.account = None
+        self.started = False
         self.state = {"connected": False}
         self.error = ""
 
@@ -49,14 +50,15 @@ class DailyProduction:
                         target = amount(reserve)
                         if target < 0 or target != round(target,2):
                             raise ValueError("Enter a nonnegative dollar reserve in cents.")
-                        if v["daily_armed"] or v["daily_owned"] or any(r["strategy"]=="daily" for r in v["pending"]):
-                            raise ValueError("Pause entries and wait for daily positions and orders to clear before resizing.")
+                        if v["daily_owned"] or any(r["strategy"]=="daily" for r in v["pending"]):
+                            raise ValueError("Wait for daily positions and orders to clear before resizing.")
                         delta = target - v["daily_cash"]
                         if delta > 0 and (v["blocked"] or delta > v["unassigned_cash"]):
                             raise ValueError("The requested reserve exceeds reconciled, unassigned cash.")
                         db.execute("""INSERT INTO daily_live_config VALUES(?,?,?,0) ON CONFLICT(account)
                                    DO UPDATE SET budget=excluded.budget,funding=funding+excluded.funding""",
                                    (account,target,delta))
+                        db.execute("UPDATE daily_live_config SET armed=? WHERE account=?", (target > 0, account))
                     else:
                         if action == "arm" and (confirmation != "ENABLE DAILY LIVE" or v["daily_budget"] <= 0 or v["blocked"]):
                             raise ValueError("Set a funded reserve and confirm ENABLE DAILY LIVE before enabling orders.")
@@ -70,14 +72,15 @@ class DailyProduction:
 
     def run(self):
         now = datetime.now(EASTERN)
-        if self.client is None:
-            with closing(sqlite3.connect(self.book.path)) as db:
-                row = db.execute("SELECT account FROM daily_live_config WHERE budget>0 LIMIT 1").fetchone()
-            if not row:
-                return
-            self.connect(expected=row[0])
         with self.book.guard():
+            if self.client is None:
+                self.connect()
             v = self.view()
+            if not self.started and v["daily_budget"] > 0 and not v["daily_armed"]:
+                with closing(sqlite3.connect(self.book.path)) as db, db:
+                    db.execute("UPDATE daily_live_config SET armed=1 WHERE account=?", (self.account,))
+                v = self.view()
+            self.started = True
             self.publish(v,now)
             self.error = ""
             self.trade(v, now)

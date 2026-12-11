@@ -3,13 +3,13 @@ from __future__ import annotations
 import asyncio
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
-import ipaddress
+from getpass import getpass
 import os
-from urllib.parse import urlsplit
+from dashboard_auth import install as install_auth
 from pathlib import Path
 from dotenv import load_dotenv
 
-from fastapi import Depends, FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException
 from fastapi import Request
 from fastapi.responses import HTMLResponse, JSONResponse, FileResponse
 from pydantic import BaseModel, Field
@@ -20,6 +20,7 @@ from daily_simulator import DailySimulator
 from daily_production import DailyProduction
 
 APP_DIR = Path(__file__).resolve().parent
+load_dotenv(APP_DIR / "dashboard.env")
 load_dotenv(APP_DIR / "finnhub.env")
 load_dotenv(APP_DIR / "tastytrade.env")
 load_dotenv(APP_DIR / "massive.env")
@@ -34,6 +35,10 @@ async def refresh_worker():
         started = asyncio.get_running_loop().time()
         try:
             async with refresh_lock:
+                try:
+                    await asyncio.to_thread(service.ensure_automation)
+                except Exception as exc:
+                    service.last_error = f"Automatic connection failed: {exc}"
                 await asyncio.to_thread(service.refresh)
         except Exception as exc:
             service.last_error = f"Refresh failed: {exc}"
@@ -61,6 +66,19 @@ async def daily_worker():
             await asyncio.sleep(5)
 
 
+async def longterm_connection_worker():
+    while not service.longterm_client:
+        try:
+            def connect():
+                with service.capital.guard():
+                    client, account, _ = service.broker_connection("Production")
+                    service.longterm_client, service.longterm_account = client, account
+            await asyncio.to_thread(connect)
+        except Exception as exc:
+            service.longterm_connection_error = str(exc)
+            await asyncio.sleep(30)
+
+
 async def daily_production_worker():
     while True:
         try:
@@ -72,8 +90,13 @@ async def daily_production_worker():
 
 @asynccontextmanager
 async def lifespan(_app):
+    if not os.getenv("STOCKTRADER_PASSWORD"):
+        raise RuntimeError("Set STOCKTRADER_PASSWORD before starting the server.")
+    environment = os.getenv("STOCKTRADER_ENVIRONMENT", "Sandbox")
+    service.configure({"environment": environment})
+    service.snapshot["environment"] = environment
     tasks = [asyncio.create_task(worker()) for worker in
-             (service.feed.run, service.feed.backfill_minutes, refresh_worker, sentiment_worker, daily_worker, daily_production_worker)]
+             (service.feed.run, service.feed.backfill_minutes, refresh_worker, sentiment_worker, daily_worker, daily_production_worker, longterm_connection_worker)]
     try:
         yield
     finally:
@@ -85,34 +108,18 @@ async def lifespan(_app):
 app = FastAPI(title="StockTrader", docs_url=None, redoc_url=None, lifespan=lifespan)
 
 
-def is_local_request(request: Request):
-    peer = request.client.host if request.client else ""
-    try:
-        return ipaddress.ip_address(peer).is_loopback
-    except ValueError:
-        return False
+def signed_in(request: Request):
+    return request.state.authenticated
 
 
-app.include_router(longterm_router(is_local_request, service))
-
-
-@app.middleware("http")
-async def local_network(request: Request, call_next):
-    if request.method in {"POST", "PUT", "PATCH", "DELETE"}:
-        origin = request.headers.get("origin")
-        if origin:
-            parsed = urlsplit(origin)
-            if parsed.netloc != request.headers.get("host") or parsed.scheme != request.url.scheme:
-                return JSONResponse({"detail": "Cross-site requests are not accepted."}, status_code=403)
-    return await call_next(request)
+install_auth(app)
+app.include_router(longterm_router(signed_in, service))
 
 
 class Controls(BaseModel):
     settings: dict = Field(default_factory=dict)
     action: str = "refresh"
-    arm: bool = False
     production_ack: bool = False
-    live_phrase: str = ""
     virtual_equity: float | None = None
     symbol: str | None = None
     target_environment: str | None = None
@@ -148,16 +155,12 @@ class DailyControl(BaseModel):
 
 
 @app.get("/api/daily-trader/production")
-def daily_production_state(local=Depends(is_local_request)):
-    if not local:
-        raise HTTPException(403, "Daily Trader production is available on the StockTrader host.")
+def daily_production_state():
     return {**daily_live.state, "error": daily_live.error}
 
 
 @app.post("/api/daily-trader/production")
-def daily_production_control(request: DailyControl, local=Depends(is_local_request)):
-    if not local:
-        raise HTTPException(403, "Daily Trader production controls require local access.")
+def daily_production_control(request: DailyControl):
     try:
         return daily_live.control(request.action, request.account, request.reserve, request.confirmation)
     except Exception as exc:
@@ -167,13 +170,11 @@ def daily_production_control(request: DailyControl, local=Depends(is_local_reque
 @app.get("/api/state")
 def get_state(request: Request):
     return {**service.snapshot, "last_error": service.last_error, "period_options": service.settings["periods"],
-            "access_mode": "local" if is_local_request(request) else "view-only"}
+            "access_mode": "authenticated"}
 
 
 @app.post("/api/settings")
-async def update_settings(request: Controls, _local=Depends(is_local_request)):
-    if not _local:
-        raise HTTPException(403, "Settings can only be changed on the StockTrader host.")
+async def update_settings(request: Controls):
     async with refresh_lock:
         previous_environment = service.settings["environment"]
         try:
@@ -187,9 +188,7 @@ async def update_settings(request: Controls, _local=Depends(is_local_request)):
 
 
 @app.post("/api/controls")
-async def controls(request: Controls, _local=Depends(is_local_request)):
-    if not _local:
-        raise HTTPException(403, "Trading controls are available only on the StockTrader host.")
+async def controls(request: Controls):
     try:
         async with refresh_lock:
             if request.action in {"close_position", "close_all_positions"}:
@@ -203,16 +202,11 @@ async def controls(request: Controls, _local=Depends(is_local_request)):
                 snapshot = await asyncio.to_thread(service.refresh)
                 return {"result": result, "snapshot": snapshot}
             service.configure(request.settings)
-            if request.action == "connect":
-                result = await asyncio.to_thread(service.connect, service.settings["environment"])
-            elif request.action == "set_virtual_equity":
+            if request.action == "set_virtual_equity":
                 if request.virtual_equity is None:
                     raise HTTPException(400, "Enter a virtual equity amount.")
                 await asyncio.to_thread(service.set_virtual_equity, request.virtual_equity)
                 result = {"virtual_equity": request.virtual_equity}
-            elif request.action in {"start", "stop"}:
-                service.automate(request.action, request.arm, request.production_ack, request.live_phrase)
-                result = {"automation": service.auto_enabled}
             elif request.action != "refresh":
                 raise HTTPException(400, "Unknown action.")
             else:
@@ -232,9 +226,7 @@ def sentiment_universe():
 
 
 @app.post("/api/sentiment")
-def sentiment(request: SentimentRequest, _local=Depends(is_local_request)):
-    if not _local:
-        raise HTTPException(403, "Sentiment runs are available only on the StockTrader host.")
+def sentiment(request: SentimentRequest):
     from article_sentiment import fetch_stock_articles, score_articles
     from sentiment_store import save_sentiment_snapshot
     symbols = list(dict.fromkeys(s.strip().upper() for s in request.symbols if s.strip()))
@@ -269,6 +261,8 @@ def sentiment(request: SentimentRequest, _local=Depends(is_local_request)):
 
 
 if __name__ == "__main__":
+    if not os.getenv("STOCKTRADER_PASSWORD"):
+        os.environ["STOCKTRADER_PASSWORD"] = getpass("Choose a StockTrader dashboard password: ")
     import uvicorn
     uvicorn.run(app, 
                 host=os.getenv("STOCKTRADER_HOST", "0.0.0.0"),

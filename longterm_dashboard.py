@@ -38,7 +38,6 @@ class LiveSymbol(BaseModel):
 
 class LiveConfirm(BaseModel):
     token: str
-    phrase: str
 
 
 def model_inputs(backtest=False):
@@ -60,15 +59,15 @@ def model_errors():
         raise HTTPException(400, str(exc)) from exc
 
 
-def longterm_router(local_access, service=None):
+def longterm_router(access_check, service=None):
     router = APIRouter(prefix="/api/longterm")
 
-    def require_local(local: bool = Depends(local_access)):
-        if not local:
-            raise HTTPException(403, "Long-term controls are available on the StockTrader host.")
+    def require_access(allowed: bool = Depends(access_check)):
+        if not allowed:
+            raise HTTPException(403, "Sign in to use the long-term controls.")
 
     @router.get("/rankings")
-    def rankings(as_of: date | None = None, local: bool = Depends(local_access)):
+    def rankings(as_of: date | None = None, allowed: bool = Depends(access_check)):
         with model_errors():
             market, cfg = model_inputs()
             day = market.session_on_or_before(as_of.isoformat() if as_of else None)
@@ -82,7 +81,7 @@ def longterm_router(local_access, service=None):
                         historical_backtest=(not os.getenv("STOCKTRADER_LONGTERM_DATA")
                                              and default_backtest_data() == HISTORY),
                         backtest_end=date.today().isoformat(),
-                        default_start=market.days[max(0, len(market.days)-252)], can_run=local,
+                        default_start=market.days[max(0, len(market.days)-252)], can_run=allowed,
                         weights=cfg["weights"], ratings=ratings)
 
     @router.get("/portfolio")
@@ -93,7 +92,7 @@ def longterm_router(local_access, service=None):
                 return {"account": None, "journal": []}
             return inspect_account(path, include_journal=True, limit=30)
 
-    @router.post("/paper", dependencies=[Depends(require_local)])
+    @router.post("/paper", dependencies=[Depends(require_access)])
     def advance(dates: PaperDates):
         with model_errors():
             market, cfg = model_inputs()
@@ -109,7 +108,7 @@ def longterm_router(local_access, service=None):
                     "benchmark": cfg["benchmark"], "comparison": cfg["comparison"]}
 
     if service is not None:
-        live = APIRouter(prefix="/production", dependencies=[Depends(require_local)])
+        live = APIRouter(prefix="/production", dependencies=[Depends(require_access)])
 
         @live.post("/connect")
         def connect_live():
@@ -123,7 +122,7 @@ def longterm_router(local_access, service=None):
         def live_state():
             with model_errors(), service.capital.guard():
                 if not service.longterm_client:
-                    return {"account": None}
+                    return {"account": None, "error": getattr(service, "longterm_connection_error", "")}
                 return longterm_live.overview(service, longterm_live.broker_view(service))
 
         @live.post("/allocation")
@@ -148,7 +147,7 @@ def longterm_router(local_access, service=None):
         def submit_live(data: LiveConfirm):
             with model_errors(), service.capital.guard():
                 market, cfg = model_inputs()
-                return longterm_live.submit(service, market, cfg, data.token, data.phrase)
+                return longterm_live.submit(service, market, cfg, data.token)
 
         @live.post("/rotation")
         def preview_rotation():

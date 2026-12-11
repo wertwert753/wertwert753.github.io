@@ -369,6 +369,7 @@ tr:last-child td { border-bottom: 0; }
         <button id="nav-longterm" aria-controls="longterm" onclick="showTab('longterm')">Long-Term</button>
     </nav>
 
+    <form method="post" action="/logout"><button class="btn btn-secondary">Sign out</button></form>
     <span id="status" class="status">Initializing...</span>
 </header>
 
@@ -385,50 +386,14 @@ tr:last-child td { border-bottom: 0; }
         <input id="manual-symbols" placeholder="NVDA, AAPL, MSFT">
     </div>
 
-    <div class="field">
-        <label>
-            <input id="arm" type="checkbox">
-            Enable automatic orders
-        </label>
-    </div>
-
-    <div class="field">
-        <label>
-            <input id="ack" type="checkbox">
-            Authorize Production orders
-        </label>
-    </div>
-
-    <div class="field">
-        <label>Type ENABLE LIVE TRADING</label>
-        <input id="phrase" type="password" autocomplete="off">
-    </div>
-
     <div class="actions">
-        <button class="btn btn-primary btn-full"
-                onclick="action('connect')">
-            Connect account
-        </button>
-
-        <button class="btn btn-primary btn-full"
-                onclick="action('start')">
-            Start automation
-        </button>
-
-        <button class="btn btn-secondary btn-full"
-                onclick="action('stop')">
-            Stop automation
-        </button>
-
         <button class="btn btn-secondary btn-full"
                 onclick="refresh()">
             Refresh dashboard
         </button>
     </div>
 
-    <p class="caption">
-        Production orders require explicit authorization and confirmation.
-    </p>
+
 
 </aside>
 
@@ -474,16 +439,11 @@ tr:last-child td { border-bottom: 0; }
     Entries require a fresh trade between 9:30 and 10:00 a.m. Positions settle at session close using the Yahoo daily close when available, or the last saved session price.</p>
     <section id="daily-live-controls" class="panel" hidden>
         <h2>Production account</h2>
-        <p>Reserve dollars from the shared tastytrade account. Morning entries buy whole shares with a broker-held sell stop 10% below the entry limit. Closing starts five minutes before the scheduled market close.</p>
-        <button id="daily-connect" class="btn btn-secondary" onclick="dailyControl('connect')">Connect tastytrade</button>
+        <p>A positive reserve enables automatic live entries from the shared tastytrade account. Morning entries buy whole shares with a broker-held sell stop 10% below the entry limit. Closing starts five minutes before the scheduled market close.</p>
         <div id="daily-live-settings" hidden>
             <label for="daily-reserve">Dollar reserve</label>
             <input id="daily-reserve" type="number" min="0" step="0.01" placeholder="0.00">
             <button class="btn btn-secondary" onclick="dailyControl('reserve')">Save reserve</button>
-            <label for="daily-confirm">Type ENABLE DAILY LIVE to enable live entries</label>
-            <input id="daily-confirm" autocomplete="off">
-            <button id="daily-arm" class="btn" onclick="dailyControl('arm')">Enable live entries</button>
-            <button id="daily-pause" class="btn btn-secondary" onclick="dailyControl('pause')">Pause live entries</button>
         </div>
         <p id="daily-control-result" role="status"></p>
     </section>
@@ -545,7 +505,6 @@ tr:last-child td { border-bottom: 0; }
         <section id="lt-live" aria-label="Long-term Production" hidden>
             <h2 class="section">Long-term Production funds</h2>
             <p class="caption">Set the share of Tastytrade account equity dedicated to long-term orders. Paper funds are managed in Paper portfolio.</p>
-            <button id="lt-connect" class="btn btn-secondary" onclick="liveAction('connect')">Connect Tastytrade</button>
             <div id="lt-live-connected" hidden>
                 <p id="lt-live-account" class="caption"></p>
                 <div id="lt-live-metrics" class="metrics"></div>
@@ -561,7 +520,6 @@ tr:last-child td { border-bottom: 0; }
                 </form>
                 <form id="lt-confirm-form" class="panel" hidden>
                     <p id="lt-confirm-details"></p>
-                    <div class="field"><label for="lt-confirm-phrase">Type ENABLE LIVE TRADING to submit this order</label><input id="lt-confirm-phrase" autocomplete="off" required pattern="ENABLE LIVE TRADING"></div>
                     <button class="btn btn-danger">Submit to Tastytrade</button>
                 </form>
                 <div id="lt-live-holdings"></div>
@@ -754,6 +712,7 @@ async function call(url, body) {
         body: body ? JSON.stringify(body) : undefined
     });
 
+    if (response.status === 401) { window.location.replace("/login"); throw Error("Sign in required."); }
     const data = await response.json();
 
     if (!response.ok)
@@ -787,27 +746,17 @@ let dailyBusy = false;
 let researchKey = "";
 let dailyMode = "paper", dailyAccount = null, dailyControlBusy = false, dailyOpened = false;
 async function openDaily() {
-    if (!dailyOpened && state?.access_mode !== "view-only") {
+    if (!dailyOpened) {
         dailyOpened = true;
         try {
             const live = await call("/api/daily-trader/production");
             if (live.armed) return selectDaily("live");
-        } catch { /* Paper remains accessible from view-only hosts. */ }
+        } catch { }
     }
     return loadDaily();
 }
 async function selectDaily(mode) {
     if (dailyControlBusy) return;
-    if (dailyMode === "live" && mode === "paper" && dailyAccount) {
-        dailyControlBusy = true;
-        try {
-            await call("/api/daily-trader/production", {action:"pause",account:dailyAccount});
-            $("daily-control-result").textContent = "New live entries paused. Existing positions remain scheduled for closing.";
-        } catch (error) {
-            $("daily-control-result").textContent = error.message;
-            return;
-        } finally { dailyControlBusy = false; }
-    }
     dailyMode = mode;
     const live = mode === "live";
     $("daily-paper-tab").setAttribute("aria-pressed", String(!live));
@@ -824,8 +773,7 @@ async function dailyControl(action) {
     try {
         const reserve = $("daily-reserve").value;
         await call("/api/daily-trader/production", {action, account:dailyAccount,
-            reserve:reserve === "" ? null : Number(reserve), confirmation:$("daily-confirm").value});
-        $("daily-confirm").value = "";
+            reserve:reserve === "" ? null : Number(reserve)});
         $("daily-control-result").textContent = {connect:"Connected.",reserve:"Reserve saved.",arm:"Live entries enabled.",pause:"Live entries paused. Existing positions remain scheduled for closing."}[action];
         await loadDaily();
     } catch (e) { $("daily-control-result").textContent = e.message; }
@@ -841,9 +789,6 @@ async function loadDaily() {
         if (live) {
             dailyAccount = d.account || null;
             $("daily-live-settings").hidden = !d.connected;
-            $("daily-connect").hidden = Boolean(d.connected);
-            $("daily-arm").disabled = d.armed || !d.budget;
-            $("daily-pause").disabled = !d.armed;
             $("daily-note").textContent = [d.account, d.connected ? (d.armed ? "Live entries enabled" : "Live entries paused") : "Disconnected",
                 ...(d.pending || []).map(p => p.symbol + " " + p.action + " · " + p.status), d.coverage, d.error].filter(Boolean).join(" · ");
             if (!d.connected) { $("daily-results").hidden = true; return; }
@@ -896,10 +841,8 @@ async function liveAction(action) {
     liveBusy = true;
     const note = $("lt-live-note");
     const token = liveToken;
-    const phrase = $("lt-confirm-phrase").value;
     liveToken = null;
     $("lt-confirm-form").hidden = true;
-    $("lt-confirm-phrase").value = "";
     const buttons = [...$("lt-live").querySelectorAll("button")];
     buttons.forEach(button => button.disabled = true);
     note.textContent = "Checking long-term Production…";
@@ -919,18 +862,18 @@ async function liveAction(action) {
             return;
         }
         if (action === "submit") {
-            const result = await call(path + action, {token, phrase});
+            const result = await call(path + action, {token});
             status = result.status;
             data = await call(path + "state");
         } else if (action === "allocation") {
             data = await call(path + action, {account:liveAccount, percent:Number($("lt-cap").value)});
             status = "Allocation saved.";
         } else {
-            data = await call(path + action, action === "connect" ? {} : undefined);
+            data = await call(path + action);
         }
         liveAccount = data.account;
+        if (!liveAccount) status = data.error || "Connecting to tastytrade.";
         $("lt-live-connected").hidden = !liveAccount;
-        $("lt-connect").hidden = Boolean(liveAccount);
         if (liveAccount) {
             $("lt-live-account").textContent = "Tastytrade Production · " + liveAccount;
             $("lt-cap").value = data.allocation_pct;
@@ -1089,7 +1032,7 @@ async function loadLongTermAccount(advance = false) {
         }
         const data = await call("/api/longterm/portfolio");
         displayLongTermAccount(data);
-        note.textContent = longTermData.can_run ? message : "View-only access. Advance the paper account on the StockTrader host.";
+        note.textContent = message;
     } catch (error) {
         note.textContent = (message ? message + " " : "") + error.message;
     } finally {
@@ -1155,24 +1098,7 @@ $("lt-replay-form").addEventListener("submit", event => {
     runLongTermBacktest();
 });
 
-async function action(name) {
-    try {
-        const result = await call("/api/controls", {
-            settings: settings(),
-            action: name,
-            arm: $("arm").checked,
-            production_ack: $("ack").checked,
-            live_phrase: $("phrase").value
-        });
 
-        $("phrase").value = "";
-
-        if (result.snapshot) render(result.snapshot);
-
-    } catch(e) {
-        alert(e.message);
-    }
-}
 
 async function setVirtualEquity() {
     const entered = prompt(
@@ -1210,7 +1136,7 @@ function dismissPositionMenu() {
 }
 function showPositionMenu(event, row) {
     event.preventDefault();
-    if (closeBusy || state?.access_mode === "view-only") return;
+    if (closeBusy) return;
     closeTarget = {symbol:row.dataset.position, environment:state.environment, account:state.account_number};
     const menu = $("position-menu");
     $("position-close").textContent = "Close " + closeTarget.symbol + " position";
@@ -1490,18 +1416,13 @@ function render(d) {
         !(d.positions || []).some(p => p.symbol === closeTarget.symbol))) dismissPositionMenu();
     state = d;
 
-    document.body.classList.toggle(
-        "read-only", d.access_mode === "view-only"
-    );
 
     $("status").textContent =
         (d.environment || "") + " · " +
-        (d.automation ? "Production AUTOMATION ON" : "Production Automation off") +
+        (d.automation ? "Automation on" : "Automation off") +
         " · " + (d.refreshed_at || "");
 
-    let html = d.access_mode === "view-only"
-        ? '<div class="notice">Network view-only access. Trading controls and sentiment runs are available on the StockTrader host.</div>'
-        : "";
+    let html = "";
     let activity = "";
     const feed = d.market_data;
     if (feed) {
@@ -1519,8 +1440,8 @@ function render(d) {
     if (d.last_error)
         html += `<div class="notice error">${esc(d.last_error)}</div>`;
 
-    const canClose = d.access_mode !== "view-only" && (d.environment === "Sandbox" || d.connected);
-    const closeButton = d.access_mode === "view-only" ? "" :
+    const canClose = (d.environment === "Sandbox" || d.connected);
+    const closeButton = 
         `<button type="button" class="btn btn-secondary" onclick="closePositions()"
             ${canClose && d.positions?.length ? "" : "disabled"}>Close All Positions</button>`;
     if (d.environment === "Sandbox") {
@@ -1552,7 +1473,7 @@ function render(d) {
     } else {
         if (!d.connected)
             html += `<div class="notice">
-                Production selected. Connect your account to load balances.
+                Connecting to the Production account.
             </div>`;
 
         html += `
@@ -1862,10 +1783,10 @@ async function init() {
         if (Array.isArray(current.watchlist)) {
             $("manual-symbols").value = (current.watchlist || []).join(", ");
         }
-        if (current.access_mode === "view-only") render(current);
-        else await loadSelectedEnvironment();
+        $("cfg-environment").value = current.environment;
+        render(current);
         await loadSymbols();
-        if (current.access_mode !== "view-only") runSentiment();
+        runSentiment();
     } catch(e) {
         $("status").textContent = "Initialization error · " + e.message;
     }

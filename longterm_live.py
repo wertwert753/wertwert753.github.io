@@ -148,10 +148,10 @@ def preview(service, market, cfg, symbol=None):
                 edits_stop="stop-edits" in order)
 
 
-def submit(service, market, cfg, token, phrase):
+def submit(service, market, cfg, token):
     saved = getattr(service, "longterm_preview", None)
-    if phrase != "ENABLE LIVE TRADING" or not saved or token != saved[0] or time.monotonic()>saved[1]:
-        raise ValueError("Preview the order again and enter ENABLE LIVE TRADING to submit it.")
+    if not saved or token != saved[0] or time.monotonic()>saved[1]:
+        raise ValueError("Preview the order again before submitting it.")
     service.longterm_preview = None
     _, _, account, expected, order, fees, pct = saved
     view = broker_view(service)

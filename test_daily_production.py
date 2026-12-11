@@ -60,9 +60,7 @@ class DailyProductionTests(unittest.TestCase):
             clock.now.return_value = now
             with patch("capital_book.datetime", wraps=datetime) as ledger_clock:
                 ledger_clock.now.return_value = now
-                live.trade(live.view(),now)
-                self.assertFalse(broker.orders)
-                live.control("arm","A",None,"ENABLE DAILY LIVE")
+                self.assertTrue(live.view()["daily_armed"])
                 live.trade(live.view(),now)
                 live.trade(live.view(),now)
         if short:
