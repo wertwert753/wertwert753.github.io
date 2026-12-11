@@ -112,8 +112,8 @@ class TradingService:
             "max_gap_pct": 0.5, "daily_loss_pct": 2.0, "stop_loss": .01,
             "symbols": [], "periods": {"1s": ["1m", "5m", "7d"], "5s": ["1m", "5m", "15m", "7d"],
                        "15s": ["5m", "15m", "30m", "1h", "7d"], "1m": ["7d"], "5m": ["5d", "30d", "60d"],
-                       "15m": ["5d", "30d", "60d"], "30m": ["5d", "30d", "60d"],
-                       "60m": ["5d", "30d", "60d"]},
+                       "15m": ["7d", "30d", "60d"], "30m": ["7d", "30d", "60d"],
+                       "60m": ["7d", "30d", "60d"]},
         }
         self.snapshot = {"environment": "Sandbox", "signals": [], "positions": [],
                          "simulator": {}, "equity": [], "events": [], "bars": {},
