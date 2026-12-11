@@ -5,4 +5,3 @@ build/
 __pycache__/
 stocktrader-positions.log
 trading_dashboard.broker-lock.sqlite3
-dashboard.env
