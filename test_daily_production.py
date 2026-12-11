@@ -15,10 +15,23 @@ from test_strategy_funding import Broker
 
 
 class DailyProductionTests(unittest.TestCase):
+    def test_broker_rejects_short_entries_before_network_access(self):
+        client = TastytradeClient("unused", "unused")
+        with patch.object(client, "_request") as request:
+            with self.assertRaises(ValueError):
+                client.build_equity_order("ABC", "Sell to Open", 1, 10)
+            order = client.build_equity_order("ABC", "Buy to Open", 1, 10)
+            order["legs"][0]["action"] = "Sell to Open"
+            with self.assertRaises(ValueError):
+                client.dry_run_order("A", order)
+            with self.assertRaises(ValueError):
+                client.submit_order("A", order, confirm_live=True)
+            request.assert_not_called()
+
     def test_shared_reserve_confirmation_fill_and_paused_exit(self):
         self.check_trade(short=False)
 
-    def test_short_reserve_mark_and_cover(self):
+    def test_cached_negative_score_cannot_open_short(self):
         self.check_trade(short=True)
 
     def check_trade(self, short):
@@ -52,28 +65,34 @@ class DailyProductionTests(unittest.TestCase):
                 live.control("arm","A",None,"ENABLE DAILY LIVE")
                 live.trade(live.view(),now)
                 live.trade(live.view(),now)
+        if short:
+            self.assertFalse(broker.orders)
+            return
         order, = broker.orders.values()
+        stop = broker.brackets[order["external-identifier"]]["orders"][0]
+        self.assertEqual(stop["stop-trigger"], "44.10")
+        self.assertEqual(stop["source"], "StockTrader/DailyStop")
         self.assertEqual(order["legs"][0]["quantity"],10)
-        self.assertEqual(order["legs"][0]["action"],"Sell to Open" if short else "Buy to Open")
+        self.assertEqual(order["legs"][0]["action"],"Buy to Open")
         order["status"] = "Filled"
         order["legs"][0]["fills"] = [{"quantity":10,"fill-price":48}]
-        broker.positions = [{"symbol":"ABC","quantity":10,"mark":49, "quantity-direction":"Short" if short else "Long"}]
-        broker.cash += 480 if short else -480
+        broker.positions = [{"symbol":"ABC","quantity":10,"mark":49, "quantity-direction":"Long"}]
+        broker.cash += -480
         live.control("pause","A",None,"")
         v = live.view()
         self.assertTrue("ABC" in v["protected"])
-        self.assertEqual(v["daily_cash"],980 if short else 20)
-        self.assertEqual(v["daily_equity"],490 if short else 510)
-        self.assertEqual(v["daily_available"],0 if short else 10)
+        self.assertEqual(v["daily_cash"],20)
+        self.assertEqual(v["daily_equity"],510)
+        self.assertEqual(v["daily_available"],10)
         live.publish(v,now)
-        self.assertEqual(live.state["positions"][0]["pnl"], -10 if short else 10)
+        self.assertEqual(live.state["positions"][0]["pnl"], 10)
         live.trade(v, now.replace(hour=15,minute=56))
-        self.assertEqual(list(broker.orders.values())[-1]["legs"][0]["action"],"Buy to Close" if short else "Sell to Close")
+        self.assertEqual(list(broker.orders.values())[-1]["legs"][0]["action"],"Sell to Close")
         cover = list(broker.orders.values())[-1]
         cover["status"] = "Filled"
         cover["legs"][0]["fills"] = [{"quantity":10,"fill-price":45}]
         broker.positions = []
         settled = live.view()
         self.assertFalse(settled["daily_owned"])
-        self.assertEqual(settled["daily_equity"], 530 if short else 470)
+        self.assertEqual(settled["daily_equity"], 470)
         self.assertEqual(paper.snapshot()["equity"],500)

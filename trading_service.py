@@ -21,7 +21,7 @@ from tastytrade_client_orders import PRODUCTION_URL, SANDBOX_URL, TastytradeAPIE
 
 PT, ET = ZoneInfo("America/Los_Angeles"), ZoneInfo("America/New_York")
 WATCHLIST_LIMIT = 50
-TERMINAL_ORDER_STATES = {"filled", "cancelled", "canceled", "rejected", "expired"}
+TERMINAL_ORDER_STATES = {"filled", "cancelled", "canceled", "rejected", "expired", "removed", "partially removed", "replaced"}
 
 
 def lookback_days(period):
@@ -145,6 +145,9 @@ class TradingService:
             CREATE TABLE IF NOT EXISTS sandbox_sim_equity(id INTEGER PRIMARY KEY,account_key TEXT NOT NULL,timestamp TEXT NOT NULL,equity REAL NOT NULL);
             CREATE TABLE IF NOT EXISTS sandbox_sim_equity_adjustments(id INTEGER PRIMARY KEY,account_key TEXT NOT NULL,timestamp TEXT NOT NULL,amount REAL NOT NULL);
             """)
+            db.execute("BEGIN IMMEDIATE")
+            if "stop_price" not in {row[1] for row in db.execute("PRAGMA table_info(sandbox_sim_positions)")}:
+                db.execute("ALTER TABLE sandbox_sim_positions ADD COLUMN stop_price REAL")
 
     def _load_symbols(self, name):
         with sqlite3.connect(self.db_path) as db:
@@ -178,6 +181,11 @@ class TradingService:
 
     def configure(self, values):
         with self.lock:
+            if "stop_loss" in values:
+                distance = float(values["stop_loss"])
+                if not math.isfinite(distance) or distance < 0.01:
+                    raise ValueError("Stop loss must be at least $0.01 per share.")
+                values = dict(values, stop_loss=distance)
             if "environment" in values and values["environment"] != self.settings["environment"]:
                 self.auto_enabled = False
             if values.get("interval", self.settings["interval"]) not in INTERVAL_SECONDS:
@@ -342,6 +350,19 @@ class TradingService:
                 if position.get("instrument-type") != "Equity":
                     raise ValueError("Only equity closes are supported.")
                 if symbol in view["pending_symbols"]:
+                    converted = False
+                    for item in working:
+                        child = order_body(item)
+                        if (child.get("source") == "StockTrader/IntradayStop" and symbol in order_symbols(child)
+                                and str(child.get("status", "")).lower() not in TERMINAL_ORDER_STATES):
+                            if position.get("quantity-direction") != "Long":
+                                raise ValueError("Protective stop does not match the position direction.")
+                            client.close_via_stop(account, child, symbol, number(position, "quantity"))
+                            messages.append(f"{symbol}: requested market close using the existing stop order.")
+                            converted = True
+                            break
+                    if converted:
+                        continue
                     raise ValueError("An order for this symbol is already pending.")
                 quantity = abs(number(position, "quantity"))
                 direction = position.get("quantity-direction")
@@ -432,13 +453,15 @@ class TradingService:
                 positions = client.get_positions(account)
                 positions_as_of = datetime.now(timezone.utc)
                 orders = client.get_orders(account)
+                working = client.live_orders(account)
+                by_id = {str(order_body(o).get("id")): o for o in [*orders, *working]}
+                orders = list(by_id.values())
                 partitioned = self.capital.enabled(account)
-                if partitioned or self.capital.has_pending_manual_close(account):
-                    working = client.live_orders(account)
+                if partitioned or self.capital.has_pending_intraday_order(account):
                     view = self.capital.snapshot(client, account, balance, positions, working)
                     manual_pending = {r["symbol"] for r in view["pending"] if r["strategy"] == "manual_close"}
+                    cfg = dict(cfg, reserved_symbols=view["pending_symbols"])
                     partition = view if partitioned else None
-                    by_id = {str(order_body(o).get("id")):o for o in [*orders, *working]}
                     protected = view["protected"]
                     positions = [p for p in positions if (p.get("underlying-symbol") or p.get("symbol")) not in protected]
                     orders = [o for o in by_id.values() if not (order_symbols(order_body(o)) & protected)
@@ -672,12 +695,31 @@ class TradingService:
                     )
 
             elif in_regular_session:
+                stopped = set()
+                for symbol, q, basis, trigger in db.execute(
+                    "SELECT symbol,quantity,average_price,stop_price FROM sandbox_sim_positions WHERE account_key=?", (key,)
+                ).fetchall():
+                    mark = prices.get(symbol)
+                    if not mark or not math.isfinite(mark) or mark <= 0:
+                        continue
+                    if trigger is None:
+                        distance = float(cfg["stop_loss"])
+                        trigger = round(basis - distance if q > 0 else basis + distance, 2)
+                        db.execute("UPDATE sandbox_sim_positions SET stop_price=? WHERE account_key=? AND symbol=?",
+                                   (trigger, key, symbol))
+                    if (q > 0 and mark > trigger) or (q < 0 and mark < trigger):
+                        continue
+                    action = "SIM_CLOSE_LONG" if q > 0 else "SIM_CLOSE_SHORT"
+                    self._record_sim_trade(db, key, now, symbol, now.isoformat(), "SELL" if q > 0 else "BUY",
+                                           action, abs(q), mark, q * (mark - basis), "stop_loss")
+                    db.execute("DELETE FROM sandbox_sim_positions WHERE account_key=? AND symbol=?", (key, symbol))
+                    stopped.add(symbol)
                 for symbol, row in sorted(
                     signals.items(),
                     key=lambda kv: reversal_priority(kv[1]),
                     reverse=True,
                 ):
-                    if symbol not in prices or float(prices[symbol] or 0) <= 0:
+                    if symbol in stopped or symbol not in prices or float(prices[symbol] or 0) <= 0:
                         continue
 
                     price = float(prices[symbol])
@@ -690,7 +732,6 @@ class TradingService:
                         (key, symbol),
                     ).fetchone()
                     q, average_price, last_price = map(float, position) if position else (0.0, 0.0, 0.0)
-                    stop_loss = self.settings["stop_loss"]
 
                     # Use the latest completed HalfTrend reversal to close an
                     # existing position, even when the current bar signal is HOLD.
@@ -734,6 +775,8 @@ class TradingService:
                         )
 
                     elif q == 0:
+                        if side != "BUY":
+                            continue
                         if not row.get("entry_data_ready", True) or not is_current_entry_signal(stamp, now_et):
                             continue
                         held = db.execute(
@@ -763,35 +806,16 @@ class TradingService:
                             max(0.0, equity_before - exposure),
                         )
                         trade_qty = round(budget / price, 6) if budget > 0 else 0.0
-                        if trade_qty > 0:
-                            signed_qty = trade_qty if side == "BUY" else -trade_qty
-                            action = "SIM_OPEN_LONG" if signed_qty > 0 else "SIM_OPEN_SHORT"
+                        if trade_qty > 0 and round(price - float(cfg["stop_loss"]), 2) > 0:
+                            action = "SIM_OPEN_LONG"
                             db.execute(
                                 """
                                 INSERT INTO sandbox_sim_positions
-                                (account_key,symbol,quantity,average_price,last_price,opened_at)
-                                VALUES(?,?,?,?,?,?)
+                                (account_key,symbol,quantity,average_price,last_price,opened_at,stop_price)
+                                VALUES(?,?,?,?,?,?,?)
                                 """,
-                                (key, symbol, signed_qty, price, price, now.isoformat()),
+                                (key, symbol, trade_qty, price, price, now.isoformat(), round(price - float(cfg["stop_loss"]), 2)),
                             )
-                    elif (realized_pnl < -stop_loss):
-                        realized_pnl = q * (price - average_price)
-                        action = "SIM_CLOSE_LONG" if q > 0 else "SIM_CLOSE_SHORT"
-                        trade_qty = abs(q)
-                        db.execute(
-                            "DELETE FROM sandbox_sim_positions WHERE account_key=? AND symbol=?",
-                            (key, symbol),
-                        )
-                    # TODO: check whether stop loss works as intended
-                    elif (realized_pnl < -stop_loss) or (q > 0 and side == "SELL") or (q < 0 and side == "BUY"):
-                        realized_pnl = q * (price - average_price)
-                        action = "SIM_CLOSE_LONG" if q > 0 else "SIM_CLOSE_SHORT"
-                        trade_qty = abs(q)
-                        db.execute(
-                            "DELETE FROM sandbox_sim_positions WHERE account_key=? AND symbol=?",
-                            (key, symbol),
-                        )
-
                     if action != "NO_TRADE":
                         self._record_sim_trade(db, key, now, symbol, stamp, side, action,
                                                trade_qty, price, realized_pnl, "signal")
@@ -864,6 +888,8 @@ class TradingService:
         qty_by = {}
 
         for p in positions:
+            if p.get("instrument-type", "Equity") != "Equity":
+                continue
             symbol = str(
                 p.get("underlying-symbol", p.get("symbol", ""))
             ).upper()
@@ -962,6 +988,19 @@ class TradingService:
             })
 
         # =========================================================
+        # A contingent stop is not yet working, including during a partial entry fill.
+        for symbol, quantity, _ in portfolio:
+            if quantity <= 0:
+                continue
+            covered = sum(number(leg, "remaining-quantity", "quantity")
+                          for item in working_orders
+                          if item["order"].get("order-type") == "Stop"
+                          and str(item["order"].get("status", "")).lower() in {"live", "routed"}
+                          for leg in item["order"].get("legs", [])
+                          if leg.get("symbol") == symbol and leg.get("action") == "Sell to Close")
+            if covered < quantity:
+                warnings.append(f"{symbol}: broker shows {quantity - covered:g} shares without a confirmed working sell stop.")
+
         # 4. DAILY LOSS RESTRICTION
         # =========================================================
 
@@ -1029,6 +1068,16 @@ class TradingService:
                 symbols = item["symbols"]
                 source = item["source"].lower()
 
+                if source == "stocktrader/intradayclose":
+                    working_symbols.update(symbols)
+                    continue
+                if source == "stocktrader/intradaystop" and qty_by.get(symbols[0], 0) > 0:
+                    working_symbols.update(symbols)
+                    try:
+                        client.close_via_stop(account, order, symbols[0], qty_by[symbols[0]])
+                    except Exception as exc:
+                        warnings.append(f"Protective stop close for {symbols[0]}: {exc}")
+                    continue
                 if "stocktrader/eod" in source:
                     continue
 
@@ -1050,7 +1099,7 @@ class TradingService:
                     continue
 
                 try:
-                    client.cancel_order(account, order_id)
+                    client.cancel_working_order(account, order)
 
                     working_symbols.update(symbols)
 
@@ -1079,7 +1128,7 @@ class TradingService:
                     + ", ".join(sorted(working_symbols))
                 )
 
-                return
+                # Other symbols with no working orders can still be closed.
 
             # -----------------------------------------------------
             # Close every remaining position.
@@ -1087,7 +1136,7 @@ class TradingService:
 
             for symbol, quantity, mark in portfolio:
 
-                if not quantity:
+                if not quantity or symbol in working_symbols:
                     continue
 
                 action = (
@@ -1135,7 +1184,6 @@ class TradingService:
                             action,
                             round(qty, 4),
                             mark,
-                            stop_loss=self.settings["stop_loss"],
                             source="StockTrader/EOD",
                             allow_fractional=True
                         )
@@ -1150,7 +1198,6 @@ class TradingService:
                             symbol,
                             action,
                             int(qty),
-                            stop_loss=self.settings["stop_loss"],
                             source="StockTrader/EOD"
                         )
 
@@ -1234,8 +1281,7 @@ class TradingService:
             reverse=True
         )
 
-        partitioned = "intraday_available" in cfg
-        available = cfg.get("intraday_available", float("inf"))
+        available = cfg.get("intraday_available", min(cash, buying))
         sizing_equity = cfg.get("strategy_equity", nlv)
         for row in ordered:
 
@@ -1323,24 +1369,12 @@ class TradingService:
             details = "No order submitted."
             external = ""
 
-            # -----------------------------------------------------
-            # Get instrument fractional eligibility
-            # -----------------------------------------------------
-
-            try:
-
-                instrument = payload(
-                    client.get_equity(symbol)
-                )
-
-                fractional = bool(
-                    instrument.get(
-                        "is-fractional-quantity-eligible"
-                    )
-                )
-
-            except Exception:
-                pass
+            if contrarian_exit and not float(q).is_integer():
+                try:
+                    instrument = payload(client.get_equity(symbol))
+                    fractional = bool(instrument.get("is-fractional-quantity-eligible"))
+                except TastytradeAPIError as exc:
+                    warnings.append(f"{symbol}: could not verify fractional eligibility: {exc}")
 
             # =====================================================
             # 8. PRIORITY 1: CONTRARIAN POSITION EXIT
@@ -1369,7 +1403,14 @@ class TradingService:
                         working_source = str(working.get("source", "")).lower()
                         # Never cancel our own already-submitted contrarian
                         # close merely because it is still working.
-                        if "stocktrader/contrarianexit" in working_source:
+                        if working_source == "stocktrader/intradaystop":
+                            try:
+                                client.close_via_stop(account, order_data, symbol, q)
+                                cancel_requested = True
+                            except Exception as exc:
+                                cancel_errors.append(str(exc))
+                            continue
+                        if working_source in {"stocktrader/contrarianexit", "stocktrader/intradayclose"}:
                             cancel_requested = True
                             continue
                         order_id = str(
@@ -1379,7 +1420,7 @@ class TradingService:
                             cancel_errors.append("working order has no broker order ID")
                             continue
                         try:
-                            client.cancel_order(account, order_id)
+                            client.cancel_working_order(account, working["order"])
                             cancel_requested = True
                         except Exception as cancel_exc:
                             cancel_errors.append(f"{order_id}: {cancel_exc}")
@@ -1490,68 +1531,32 @@ class TradingService:
                     status = "Blocked"
                     details = "Finnhub order price is too far from the signal candle close."
 
+                elif side == "BUY":
+                    long_exposure = sum(
+                        abs(pq) * pm
+                        for _, pq, pm in portfolio
+                        if pq > 0
+                    )
+
+                    budget = min(
+                        sizing_equity * float(cfg["allocation_pct"]) / 100,
+                        available,
+                        buying,
+                        cash,
+                        float(cfg["max_order_notional"]),
+                        max(
+                            0,
+                            sizing_equity * float(cfg["max_portfolio_pct"]) / 100
+                            - long_exposure
+                        )
+                    )
+
+                    qty = math.floor(budget / price)
+
+                    action = "Buy to Open"
                 else:
-
-                    # ---------------------------------------------
-                    # Long entry
-                    # ---------------------------------------------
-
-                    if side == "BUY":
-
-                        long_exposure = sum(
-                            abs(pq) * pm
-                            for _, pq, pm in portfolio
-                            if pq > 0
-                        )
-
-                        budget = min(
-                            sizing_equity * float(cfg["allocation_pct"]) / 100,
-                            available,
-                            buying,
-                            cash,
-                            float(cfg["max_order_notional"]),
-                            max(
-                                0,
-                                sizing_equity * float(cfg["max_portfolio_pct"]) / 100
-                                - long_exposure
-                            )
-                        )
-
-                        qty = (
-                            math.floor(budget / price * 10000) / 10000
-                            if fractional
-                            else math.floor(budget / price)
-                        )
-
-                        action = "Buy to Open"
-
-                    # ---------------------------------------------
-                    # Short entry
-                    # ---------------------------------------------
-
-                    else:
-
-                        short_exposure = sum(
-                            abs(pq) * pm
-                            for _, pq, pm in portfolio
-                            if pq < 0
-                        )
-
-                        budget = min(
-                            sizing_equity * float(cfg["allocation_pct"]) / 100,
-                            available,
-                            buying,
-                            float(cfg["max_order_notional"]),
-                            max(
-                                0,
-                                sizing_equity * float(cfg["max_portfolio_pct"]) / 100
-                                - short_exposure
-                            )
-                        )
-
-                        qty = math.floor(budget / price)
-
-                        action = "Sell to Open"
+                    status = "Skipped"
+                    details = "Short entries are disabled."
 
             # =====================================================
             # 11. SUBMIT ORDER
@@ -1565,7 +1570,6 @@ class TradingService:
 
                     if (
                         contrarian_exit
-                        and not fractional
                         and float(qty).is_integer()
                     ):
                         order = client.build_equity_market_close(
@@ -1585,8 +1589,9 @@ class TradingService:
                                 if contrarian_exit
                                 else "StockTrader/2.0"
                             ),
+                            stop_loss=None if contrarian_exit else cfg["stop_loss"],
                             allow_fractional=(
-                                fractional
+                                contrarian_exit and fractional
                                 and action in (
                                     "Buy to Open",
                                     "Sell to Close",
@@ -1595,7 +1600,8 @@ class TradingService:
                             )
                         )
 
-                    external = order.get("external-identifier", "")
+                    entry = order.get("trigger-order", order)
+                    external = entry.get("external-identifier", "")
 
                     # ---------------------------------------------
                     # Broker dry run
@@ -1634,9 +1640,9 @@ class TradingService:
                     # confirmation; the next refresh must reconcile it.
                     # ---------------------------------------------
 
-                    track_entry = partitioned and not contrarian_exit
+                    track_entry = not contrarian_exit
                     if track_entry:
-                        maximum = (float(order["value"]) if "value" in order else qty * float(order["price"]))
+                        maximum = (float(entry["value"]) if "value" in entry else qty * float(entry["price"]))
                         fees = amount((dry.get("fee-calculation") or {}).get("total-fees"))
                         reserve = maximum + abs(fees)
                         if not math.isfinite(reserve) or reserve > available:

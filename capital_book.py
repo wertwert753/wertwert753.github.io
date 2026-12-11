@@ -83,34 +83,52 @@ class CapitalBook:
             return db.execute("""SELECT 1 FROM strategy_allocation WHERE account=? UNION ALL
                     SELECT 1 FROM daily_live_config WHERE account=? AND budget>0""", (account,account)).fetchone() is not None
 
-    def has_pending_manual_close(self, account):
+    def has_pending_intraday_order(self, account):
         with closing(sqlite3.connect(self.path)) as db:
-            return db.execute("SELECT 1 FROM strategy_intent WHERE account=? AND strategy='manual_close' AND settled=0 LIMIT 1",
+            return db.execute("SELECT 1 FROM strategy_intent WHERE account=? AND strategy IN ('manual_close','intraday') AND settled=0 LIMIT 1",
                               (account,)).fetchone() is not None
 
     def record(self, account, strategy, order, qty, notional):
-        leg = order["legs"][0]
+        entry = order.get("trigger-order", order)
+        leg = entry["legs"][0]
         with closing(sqlite3.connect(self.path)) as db, db:
-            fees = max(0., notional - qty*float(order["price"])) if strategy in {"longterm","daily"} and "price" in order else 0.
+            fees = max(0., notional - qty*float(entry["price"])) if strategy in {"longterm","daily"} and "price" in entry else 0.
             db.execute("""INSERT INTO strategy_intent(external,account,strategy,symbol,action,qty,notional,created,fees)
                           VALUES (?,?,?,?,?,?,?,?,?)""",
-                       (order["external-identifier"], account, strategy, leg["symbol"], leg["action"], qty,
+                       (entry["external-identifier"], account, strategy, leg["symbol"], leg["action"], qty,
                         notional, datetime.now(timezone.utc).isoformat(), fees))
 
+            if "trigger-order" in order and strategy in {"daily", "longterm"}:
+                stop = order["orders"][0]
+                db.execute("""INSERT INTO strategy_intent(external,account,strategy,symbol,action,qty,notional,created)
+                              VALUES(?,?,?,?,?,?,?,?)""",
+                           (stop["external-identifier"], account, strategy, leg["symbol"], "Sell to Close", qty,
+                            0., datetime.now(timezone.utc).isoformat()))
+
     def send(self, client, account, strategy, order, qty, reserve, **options):
+        entry = order.get("trigger-order", order)
         self.record(account, strategy, order, qty, reserve)
         try:
             result = client.submit_order(account, order, **options)
         except OrderRejected:
             with closing(sqlite3.connect(self.path)) as db, db:
-                db.execute("UPDATE strategy_intent SET status='rejected',settled=1 WHERE external=?",
-                           (order["external-identifier"],))
+                db.execute("UPDATE strategy_intent SET status='rejected',settled=1 WHERE external IN (?,?)",
+                           (entry["external-identifier"], entry["external-identifier"] + "-stop"))
             raise
         result = body(result)
+        if "trigger-order" in order:
+            complex_order = result.get("complex-order", {})
+            for child in complex_order.get("orders", []):
+                if (child.get("id") is not None and
+                        child.get("external-identifier") == entry["external-identifier"] + "-stop"):
+                    with closing(sqlite3.connect(self.path)) as db, db:
+                        db.execute("UPDATE strategy_intent SET broker_id=? WHERE account=? AND external=?",
+                                   (str(child["id"]), account, child["external-identifier"]))
+            result = complex_order.get("trigger-order", {})
         if result.get("id") is not None:
             with closing(sqlite3.connect(self.path)) as db, db:
                 db.execute("UPDATE strategy_intent SET broker_id=? WHERE external=?",
-                           (str(result["id"]), order["external-identifier"]))
+                           (str(result["id"]), entry["external-identifier"]))
 
     def snapshot(self, client, account, balances, positions, orders):
         pct = self.percent(account)
@@ -137,6 +155,8 @@ class CapitalBook:
             db.row_factory = sqlite3.Row
             pending = db.execute("SELECT * FROM strategy_intent WHERE account=? AND settled=0", (account,)).fetchall()
             terminal = []
+            stops = {}
+            active_stop_ids = set()
             for r in pending:
                 o = history.get(r["external"])
                 if not o:
@@ -146,13 +166,21 @@ class CapitalBook:
                         o = client.find_order(account, r["external"], r["created"])
                 if not o:
                     continue  # An ambiguous submission continues reserving funds and ownership.
+                if o.get("status", "").lower() == "replaced" and r["external"].endswith("-stop"):
+                    replacement = o.get("replacing-order-id")
+                    if not replacement:
+                        continue
+                    o = body(client.order_by_id(account, replacement))
                 leg = o["legs"][0]
                 if leg["symbol"] != r["symbol"] or leg["action"] != r["action"]:
                     raise ValueError("Broker order does not match recorded intent.")
                 status = o["status"].lower()
+                if r["external"].endswith("-stop") and status not in FINAL and o.get("order-type") == "Stop":
+                    active_stop_ids.add(r["external"])
+                    stops.setdefault(r["symbol"], []).append(o)
                 fills = leg.get("fills", [])
                 filled = sum(amount(f["quantity"]) for f in fills)
-                if status == "filled" and r["strategy"] == "longterm":
+                if status == "filled" and r["strategy"] == "longterm" and not r["external"].endswith("-stop"):
                     filled = r["qty"]
                 filled = max(filled, r["filled"])
                 if status == "filled" and not filled:
@@ -197,6 +225,15 @@ class CapitalBook:
                 seen_qty = db.execute("SELECT filled FROM strategy_intent WHERE external=?", (r["external"],)).fetchone()[0]
                 intraday_matched = (r["strategy"] == "intraday" and
                                     (not seen_qty or abs(held.get(s,0)) >= seen_qty))
+                if r["strategy"] == "intraday" and not intraday_matched and seen_qty > 0:
+                    # Both legs can fill before the first refresh, including while offline.
+                    stop_id = r["external"] + "-stop"
+                    stop = history.get(stop_id) or client.find_order(account, stop_id, r["created"])
+                    if stop and stop.get("status", "").lower() == "filled":
+                        legs = stop.get("legs", [])
+                        if len(legs) == 1 and legs[0].get("symbol") == s and legs[0].get("action") == "Sell to Close":
+                            closed = sum(amount(f["quantity"]) for f in legs[0].get("fills", []))
+                            intraday_matched = abs(held.get(s, 0)) + closed >= seen_qty
                 close_matched = (r["strategy"] == "manual_close" and
                                  (not seen_qty or abs(held.get(s, 0)) <= max(0., r["qty"] - seen_qty) + 1e-8))
                 daily_matched = r["strategy"] == "daily" and daily_owned.get(s,0) == held.get(s,0)
@@ -212,7 +249,7 @@ class CapitalBook:
                     ledger_cash -= r["fees"]
         owned = {s:q for s,q in owned.items() if q}
         protected = set(owned) | {r["symbol"] for r in pending if r["strategy"] == "longterm"}
-        pending_symbols = {r["symbol"] for r in pending}
+        pending_symbols = {r["symbol"] for r in pending if r["external"] not in active_stop_ids}
         lt_value = sum(max(0,q)*marks.get(s, 0.) for s,q in owned.items())
         daily_value = sum(q*marks.get(s,0.) for s,q in daily_owned.items())
         daily_gross = sum(abs(q)*marks.get(s,0.) for s,q in daily_owned.items())
@@ -233,10 +270,11 @@ class CapitalBook:
         for o in map(body, orders):
             if o.get("status","").lower() in FINAL:
                 continue
-            pending_symbols.update(symbols(o))
+            if o.get("external-identifier") not in active_stop_ids:
+                pending_symbols.update(symbols(o))
             if o.get("source") == SOURCE:
                 protected.update(symbols(o))
-            if o.get("external-identifier") not in known:
+            if o.get("external-identifier") not in known and o.get("source") != "StockTrader/IntradayStop":
                 # Unpriced external orders can consume cash before a local order executes.
                 unknown_value = True
         ceiling = nlv*pct/100
@@ -259,5 +297,6 @@ class CapitalBook:
                     longterm_available=0. if blocked else min(lt_free, liquid),
                     intraday_available=0. if blocked else min(intra_free, free),
                     owned=owned, opened=opened, marks=marks, protected=protected, occupied=occupied,
-                    pending_symbols=pending_symbols, pending=pending, blocked=blocked)
+                    pending_symbols=pending_symbols, stops=stops,
+                    pending=[r for r in pending if r["external"] not in active_stop_ids], blocked=blocked)
 

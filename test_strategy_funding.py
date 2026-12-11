@@ -26,6 +26,7 @@ class Broker:
         self.cash = self.equity = 10000.
         self.positions, self.orders = [], {}
         self.fee = 0.
+        self.brackets = {}
 
     def get_balances(self, account):
         return {"data":{"net-liquidating-value":self.equity,"cash-balance":self.cash,"equity-buying-power":self.cash}}
@@ -37,16 +38,42 @@ class Broker:
         return [o for o in self.orders.values() if o["status"] in ("Live","Partially Filled")]
 
     def order_by_id(self, account, order_id):
-        return next(o for o in self.orders.values() if o["id"]==order_id)
+        for order in self.orders.values():
+            if order["id"] == order_id:
+                return order
+        for parent_id in self.brackets:
+            stop = self.find_order(account, parent_id + "-stop", "")
+            if stop["id"] == order_id:
+                return stop
+        raise KeyError(order_id)
 
     def find_order(self, account, external, created):
-        return self.orders.get(external)
+        if external in self.orders:
+            return self.orders[external]
+        parent_id = external.removesuffix("-stop")
+        if external.endswith("-stop") and parent_id in self.brackets:
+            child = dict(self.brackets[parent_id]["orders"][0])
+            parent = self.orders[parent_id]
+            status = {"Filled": "Live", "Cancelled": "Cancelled"}.get(parent["status"], "Contingent")
+            child.update(id=str(1000 + int(parent["id"])), status=status)
+            return child
+
+    def close_via_stop(self, account, stop, symbol, held, *, source, limit=None):
+        updated = dict(stop, status="Live")
+        updated["order-type"] = "Limit" if limit else "Market"
+        self.orders[stop["external-identifier"]] = updated
 
     def dry_run_order(self, account, order):
         return {"data":{"fee-calculation":{"total-fees":self.fee}}}
 
     def submit_order(self, account, order, **kw):
         assert kw["confirm_live"]
+        if "trigger-order" in order:
+            entry = order["trigger-order"]
+            self.brackets[entry["external-identifier"]] = copy.deepcopy(order)
+            stop, = order["orders"]
+            assert stop["legs"][0]["quantity"] == entry["legs"][0]["quantity"]
+            order = entry
         o = dict(copy.deepcopy(order), id=str(len(self.orders)+1),status="Live")
         self.orders[o["external-identifier"]] = o
         return {"data":{"order":o}}
@@ -86,6 +113,21 @@ class FundingTests(unittest.TestCase):
         p = preview(self.svc, self.market, self.cfg, "NVDA")
         result = submit(self.svc, self.market, self.cfg, p["token"], "ENABLE LIVE TRADING")
         return self.b.orders[result["external_id"]]
+
+    def test_longterm_protected_fill_returns_cash_to_longterm(self):
+        entry = self.order()
+        stop = self.b.brackets[entry["external-identifier"]]["orders"][0]
+        self.assertEqual(stop["stop-trigger"], "18.00")
+        size = entry["legs"][0]["quantity"]
+        entry.update(status="Filled")
+        entry["legs"][0]["fills"] = [{"quantity": size, "fill-price": 20}]
+        stop.update(status="Filled", id="2")
+        stop["legs"][0]["fills"] = [{"quantity": size, "fill-price": 17.80}]
+        self.b.orders[stop["external-identifier"]] = stop
+        view = self.view()
+        self.assertFalse(view["owned"])
+        self.assertFalse(view["pending"])
+        self.assertAlmostEqual(view["ledger_cash"], 2000 - 2.20 * size)
 
     def test_midweek_order_uses_latest_daily_signal_and_limit_price(self):
         self.market.days = ["2024-05-03", "2024-05-06", "2024-05-07"]
@@ -198,6 +240,7 @@ class FundingTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             preview(self.svc,self.market,self.cfg,"SGOV")
         self.b.orders[result["external_id"]]["status"]="Filled"
+        self.b.orders[result["external_id"]]["legs"][0]["fills"] = [{"quantity":4, "fill-price":20}]
         self.b.cash=10000
         self.b.positions=[]
         bond=preview(self.svc,self.market,self.cfg)
@@ -222,6 +265,7 @@ class FundingTests(unittest.TestCase):
         self.assertEqual(sale["legs"][0]["action"],"Sell to Close")
         self.assertEqual(sale["legs"][0]["quantity"],4)
         sale["status"]="Filled"
+        sale["legs"][0]["fills"] = [{"quantity":4, "fill-price":20}]
         self.assertTrue(self.view()["blocked"])
         self.b.positions=[]
         self.b.cash=10000
@@ -259,6 +303,17 @@ class FundingTests(unittest.TestCase):
             self.assertEqual(api.get(prefix+"state").json()["reserved"],40)
         self.assertEqual(self.svc.settings["environment"],"Sandbox")
         self.assertIsNone(self.svc.client)
+
+    def test_entry_and_stop_fill_between_refreshes(self):
+        book = self.svc.capital
+        bracket = self.b.build_equity_order("ABC", "Buy to Open", 3, 10, stop_loss=0.25)
+        entry = bracket["trigger-order"]
+        book.record("A", "intraday", entry, 3, 30)
+        for order, price in ((entry, 10), (bracket["orders"][0], 9.70)):
+            order.update(id=str(len(self.b.orders) + 1), status="Filled")
+            order["legs"][0]["fills"] = [{"quantity": 3, "fill-price": price}]
+            self.b.orders[order["external-identifier"]] = order
+        self.assertFalse(self.view()["pending"])
 
     def test_same_cycle_intraday_orders_share_remaining_cash(self):
         self.svc.auto_enabled=True

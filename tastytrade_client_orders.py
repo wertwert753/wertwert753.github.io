@@ -9,6 +9,7 @@ from __future__ import annotations
 import time
 import uuid
 import math
+from decimal import Decimal, InvalidOperation
 import re
 from datetime import datetime, timedelta
 import requests
@@ -23,6 +24,9 @@ class TastytradeAPIError(RuntimeError):
 
 class OrderRejected(TastytradeAPIError):
     """The broker explicitly refused the submission."""
+
+
+EQUITY_ACTIONS = {"Buy to Open", "Sell to Close", "Buy to Close"}
 
 
 class TastytradeClient:
@@ -86,7 +90,7 @@ class TastytradeClient:
             return self._request(method, path, params=params, json_body=json_body, retry_auth=False)
         if not response.ok:
             error = TastytradeAPIError
-            if method == "POST" and path.endswith("/orders") and response.status_code in (400,401,403,404,422):
+            if method == "POST" and path.endswith(("/orders", "/complex-orders")) and response.status_code in (400,401,403,404,422):
                 error = OrderRejected
             raise error(f"{method} {path} failed ({response.status_code}): {response.text[:1000]}")
         if not response.content:
@@ -157,8 +161,8 @@ class TastytradeClient:
         symbol = str(symbol).strip().upper()
         if not re.fullmatch(r"[A-Z0-9]{1,6}(?:[./-][A-Z0-9]{1,2})?", symbol):
             raise ValueError("Invalid equity ticker or share-class suffix.")
-        if action not in ("Buy to Open", "Sell to Close", "Sell to Open", "Buy to Close"):
-            raise ValueError("Action must be Buy to Open, Sell to Close, Sell to Open, or Buy to Close.")
+        if action not in EQUITY_ACTIONS:
+            raise ValueError("Equity orders must buy to open, sell to close, or buy to close.")
         quantity = float(quantity)
         if not quantity > 0 or not math.isfinite(quantity):
             raise ValueError("Quantity must be positive and finite.")
@@ -167,7 +171,7 @@ class TastytradeClient:
         if allow_fractional and (action not in ("Buy to Open", "Sell to Close") or
                                  round(quantity, 4) != quantity):
             raise ValueError("Fractional quantities are limited to 4 decimals for long entries and exits.")
-        if float(limit_price) <= 0:
+        if not math.isfinite(float(limit_price)) or float(limit_price) <= 0:
             raise ValueError("Limit price must be positive.")
         order_id = f"stocktrader-{int(time.time())}-{uuid.uuid4().hex[:12]}"
         # tastytrade uses Notional Market orders for fractional eligible equities.
@@ -185,26 +189,36 @@ class TastytradeClient:
                 "action": action,
             }],
         }
-        if stop_loss is not None:
-            if action == "Buy to Open":
-                stop_quote = float(limit_price - stop_loss)
-            elif action == "Sell to Open":
-                stop_quote = float(limit_price + stop_loss)
-            if action == "Buy to Open" or action == "Sell to Open":
-                order_type = order["order-type"]
-                if order_type == "Notional Market":
-                    order["order-type"] = "Stop"
-                    order["stop-trigger"] = f"{stop_quote}"
-                elif order_type == "Limit":
-                    order["order-type"] = "Stop Limit"
-                    order["stop-trigger"] = f"{stop_quote}"
+        if action in {"Sell to Close", "Buy to Close"}:
+            order["advanced-instructions"] = {"strict-position-effect-validation": True}
         if fractional_notional:
             order["value"] = f"{quantity * float(limit_price):.2f}"
-            order["value-effect"] = "Credit" if action in ("Sell to Close", "Sell to Open") else "Debit"
+            order["value-effect"] = "Credit" if action == "Sell to Close" else "Debit"
         else:
             order["price"] = f"{float(limit_price):.2f}"
-            order["price-effect"] = "Credit" if action in ("Sell to Close", "Sell to Open") else "Debit"
+            order["price-effect"] = "Credit" if action == "Sell to Close" else "Debit"
             order["legs"][0]["quantity"] = int(quantity)
+        if stop_loss is not None:
+            if action != "Buy to Open" or fractional_notional:
+                raise ValueError("A protected entry requires a whole-share limit buy.")
+            try:
+                distance = Decimal(str(stop_loss))
+                price = Decimal(order["price"])
+                if not (distance.is_finite() and price.is_finite() and distance > 0):
+                    raise ValueError("Entry price and stop distance must be positive and finite.")
+                trigger = (price - distance).quantize(Decimal("0.01"))
+            except InvalidOperation as exc:
+                raise ValueError("Invalid stop price.") from exc
+            if not 0 < trigger < price:
+                raise ValueError("Stop loss must produce a positive trigger below the entry limit.")
+            stop = {
+                "order-type": "Stop", "time-in-force": "GTC", "stop-trigger": f"{trigger:.2f}",
+                "external-identifier": order_id + "-stop", "source": {"StockTrader/Daily": "StockTrader/DailyStop",
+                           "StockTrader/LongTerm": "StockTrader/LongTermStop"}.get(source, "StockTrader/IntradayStop"),
+                "advanced-instructions": {"strict-position-effect-validation": True},
+                "legs": [dict(order["legs"][0], action="Sell to Close")],
+            }
+            return {"type": "OTO", "trigger-order": order, "orders": [stop]}
         return order
 
     @staticmethod
@@ -218,9 +232,62 @@ class TastytradeClient:
         order.pop("price-effect", None)
         return order
 
+    @staticmethod
+    def _validate_equity_leg(payload):
+        legs = payload.get("legs") or []
+        if len(legs) != 1 or legs[0].get("instrument-type") != "Equity":
+            raise ValueError("Only single-leg equity orders are supported.")
+        if legs[0].get("action") not in EQUITY_ACTIONS:
+            raise ValueError("Unsupported equity action. Short entries are disabled.")
+        return legs[0]
+
+    def _order_route(self, payload):
+        if "type" not in payload:
+            leg = self._validate_equity_leg(payload)
+            if self.is_production and leg["action"] == "Buy to Open":
+                raise ValueError("Live entries require a whole-share buy with an attached broker-held sell stop.")
+            return "orders", payload
+        if payload.get("type") != "OTO" or len(payload.get("orders", [])) != 1:
+            raise ValueError("Only a single protective stop is supported.")
+        entry, stop = payload["trigger-order"], payload["orders"][0]
+        buy, sell = self._validate_equity_leg(entry), self._validate_equity_leg(stop)
+        qty = float(buy.get("quantity", 0))
+        if not (entry.get("order-type") == "Limit" and buy["action"] == "Buy to Open"
+                and stop.get("order-type") == "Stop" and sell["action"] == "Sell to Close"
+                and stop.get("advanced-instructions", {}).get("strict-position-effect-validation") is True
+                and sell["symbol"] == buy["symbol"] and qty.is_integer() and qty > 0
+                and float(sell.get("quantity", 0)) == qty
+                and 0 < float(stop["stop-trigger"]) < float(entry["price"])):
+            raise ValueError("Invalid protected equity entry.")
+        return "complex-orders", entry
+
+    def close_via_stop(self, account, stop, symbol, held, *, source="StockTrader/IntradayStop"):
+        """Convert the existing closing leg without creating a competing sell."""
+        leg = self._validate_equity_leg(stop)
+        remaining = float(leg.get("remaining-quantity", leg.get("quantity", 0)))
+        if not (stop.get("source") == source and stop.get("order-type") == "Stop"
+                and leg["action"] == "Sell to Close" and leg["symbol"] == symbol
+                and remaining == held and held > 0 and str(stop.get("id", "")).isdigit()
+                and str(stop.get("status", "")).lower() in {"live", "routed", "in flight", "received"}):
+            raise ValueError("Waiting for a working stop matching the broker position.")
+        edit = {"order-type": "Market", "time-in-force": "Day",
+                "source": source.removesuffix("Stop") + "Close"}
+        if stop.get("external-identifier"):
+            edit["external-identifier"] = stop["external-identifier"]
+        return self._request("PATCH", f"/accounts/{account}/orders/{stop['id']}", json_body=edit)
+
+    def cancel_working_order(self, account, order):
+        group = order.get("complex-order-id")
+        if group is None:
+            return self.cancel_order(account, order["id"])
+        if not str(group).isdigit():
+            raise ValueError("Invalid complex order id.")
+        return self._request("DELETE", f"/accounts/{account}/complex-orders/{group}")
+
     def dry_run_order(self, account_number, order_payload):
         """Preflight the exact payload that may later be submitted."""
-        return self._request("POST", f"/accounts/{account_number}/orders/dry-run", json_body=order_payload)
+        route, _ = self._order_route(order_payload)
+        return self._request("POST", f"/accounts/{account_number}/{route}/dry-run", json_body=order_payload)
 
     def submit_order(self, account_number, order_payload, *, confirm_live=False,
                      max_order_notional=1000.0, risk_reference_price=None):
@@ -234,34 +301,30 @@ class TastytradeClient:
         if not self.is_production:
             # Sandbox orders can be used for end-to-end testing but are still explicitly gated.
             pass
-        legs = order_payload.get("legs") or []
-        if len(legs) != 1 or legs[0].get("instrument-type") != "Equity":
-            raise ValueError("Only single-leg equity orders are supported.")
-        order_type = order_payload.get("order-type")
+        route, entry = self._order_route(order_payload)
+        leg = entry["legs"][0]
+        order_type = entry.get("order-type")
         if order_type == "Notional Market":
             if not self.is_production:
                 raise ValueError("Fractional equity notional orders are restricted to Production mode.")
-            notional = float(order_payload.get("value", 0))
+            notional = float(entry.get("value", 0))
             price = 1.0
             quantity = None
         elif order_type == "Market":
-            quantity = float(legs[0].get("quantity", 0))
+            quantity = float(leg.get("quantity", 0))
             price = float(risk_reference_price or 0)
             notional = quantity * price
         else:
-            quantity = float(legs[0].get("quantity", 0))
-            price = float(order_payload.get("price", 0))
+            quantity = float(leg.get("quantity", 0))
+            price = float(entry.get("price", 0))
             notional = quantity * price
-        if (quantity is not None and quantity <= 0) or notional <= 0 or price <= 0:
+        if not math.isfinite(notional) or (quantity is not None and quantity <= 0) or notional <= 0 or price <= 0:
             raise ValueError("Order payload has invalid quantity or risk reference price.")
-        actions = {"Buy to Open", "Sell to Close", "Sell to Open", "Buy to Close"}
-        if legs[0].get("action") not in actions:
-            raise ValueError("Order payload has an unsupported equity action.")
-        if order_type == "Market" and legs[0].get("action") not in {"Sell to Close", "Buy to Close"}:
+        if order_type == "Market" and leg.get("action") not in {"Sell to Close", "Buy to Close"}:
             raise ValueError("Market orders are restricted to closing equity positions.")
         if notional > float(max_order_notional):
             raise ValueError(f"Order notional ${notional:,.2f} exceeds configured cap ${max_order_notional:,.2f}.")
-        external_id = order_payload.get("external-identifier")
+        external_id = entry.get("external-identifier")
         if not external_id:
             raise ValueError("Order must include a unique external-identifier.")
         # Never resubmit if this identifier is already present in broker order history.
@@ -273,4 +336,4 @@ class TastytradeClient:
                     f"Order identifier {external_id} already exists in broker history; refusing duplicate submission."
                 )
         # Intentionally no retry on timeout/5xx: query broker history before any manual retry.
-        return self._request("POST", f"/accounts/{account_number}/orders", json_body=order_payload)
+        return self._request("POST", f"/accounts/{account_number}/{route}", json_body=order_payload)

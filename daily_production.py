@@ -5,7 +5,7 @@ from contextlib import closing
 from datetime import datetime, timedelta
 import sqlite3
 
-from capital_book import amount
+from capital_book import amount, body
 from daily_simulator import EASTERN, session
 
 
@@ -92,7 +92,8 @@ class DailyProduction:
         for r in pending:
             if r["action"].endswith("to Open") and (not buy_window or not v["daily_armed"]) and r["broker_id"] and r["status"] not in {"pending cancel","cancel requested","filled"}:
                 try:
-                    self.client.cancel_order(self.account,r["broker_id"])
+                    record = self.client.order_by_id(self.account, r["broker_id"])
+                    self.client.cancel_working_order(self.account, body(record))
                 except Exception as exc:
                     self.error = f"{r['symbol']} cancellation: {exc}"
         # Always manage previously opened positions, even while new entries are paused.
@@ -101,6 +102,14 @@ class DailyProduction:
             overnight = datetime.fromisoformat(last_entry).astimezone(EASTERN).date() < now.date()
             if (now >= bounds[1]-timedelta(minutes=5) or overnight) and symbol not in v["pending_symbols"]:
                 if qty and qty == v["broker_held"].get(symbol) and float(qty).is_integer():
+                    stops = v.get("stops", {}).get(symbol, [])
+                    if stops:
+                        try:
+                            stop, = stops
+                            self.client.close_via_stop(self.account, stop, symbol, qty, source="StockTrader/DailyStop")
+                        except Exception as exc:
+                            self.error = f"{symbol} close: {exc}"
+                        continue
                     action = "Sell to Close" if qty > 0 else "Buy to Close"
                     order = self.client.build_equity_market_close(symbol,action,int(abs(qty)),source="StockTrader/Daily")
                     order["advanced-instructions"] = {"strict-position-effect-validation":True}
@@ -116,7 +125,7 @@ class DailyProduction:
             run = db.execute("SELECT ready,ranks FROM daily_research WHERE day=?",(day,)).fetchone()
         if not run:
             return
-        ranks = json.loads(run["ranks"])
+        ranks = [r for r in json.loads(run["ranks"]) if r["score"] > 0]
         attempted = {r["symbol"] for r in v["daily_rows"] if datetime.fromisoformat(r["created"]).astimezone(EASTERN).date()==now.date() and r["action"].endswith("to Open")}
         for rank in ranks:
             s = rank["symbol"]
@@ -138,15 +147,8 @@ class DailyProduction:
             budget = min(v["daily_available"],v["daily_budget"]/len(ranks))
             qty = math.floor(budget/price)
             if qty:
-                action = "Buy to Open" if rank["score"] > 0 else "Sell to Open"
                 try:
-                    if action == "Sell to Open":
-                        instrument = self.client.get_equity(s)["data"]
-                        if instrument.get("lendability") != "Easy To Borrow" or instrument.get("is-closing-only"):
-                            self.error = f"{s}: unavailable for a new short."
-                            continue
-                    order = self.client.build_equity_order(s,action,qty,price,source="StockTrader/Daily")
-                    order["advanced-instructions"] = {"strict-position-effect-validation": True}
+                    order = self.client.build_equity_order(s,"Buy to Open",qty,price,stop_loss=price / 10,source="StockTrader/Daily")
                     self.submit(order,qty,price,budget)
                 except ValueError as exc:
                     self.error = f"{s}: {exc}"

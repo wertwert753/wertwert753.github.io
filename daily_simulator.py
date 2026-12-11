@@ -577,33 +577,22 @@ def research():
     ranks = []
     note_append = "Error Scoring "
     for symbol, items in groups.items():
-        score = .3*(sum(i["score"] for i in items) / len(items))
+        score = .5*(sum(i["score"] for i in items) / len(items))
         try:
-            score += .45*earnings_and_financials_score(symbol)
+            score += .3*earnings_and_financials_score(symbol)
         except:
             score += 0
             note_append += f"{symbol} "
         try:
-            score += .25*sector_trend(symbol)
+            score += .2*sector_trend(symbol)
         except:
             score += 0
             note_append += f"{symbol} " if symbol not in note_append else ""
 
-        if score:
-            ranks.append(dict(symbol=symbol, score=score, articles=items,
-                              side="Long" if score > 0 else "Short"))
-    ranks.sort(key=lambda r: (-abs(r["score"]), -len(r["articles"]), r["symbol"]))
-    # Reserve two slots on each side when both tails have enough candidates.
-    selected = []
-
-    #replace longs and shorts with just long due to tastytrade permissions
-    #for side in ("Long", "Short"):
-    #    selected.extend([r for r in ranks if r["side"] == side][:LIMIT // 2])
-    #chosen = {r["symbol"] for r in selected}
-    #selected.extend([r for r in ranks if r["symbol"] not in chosen][:LIMIT-len(selected)])
-    selected.extend([r for r in ranks if r["side"] == "Long"][:LIMIT])
-    selected_symbols = {r["symbol"] for r in selected}
-    return [r for r in ranks if r["symbol"] in selected_symbols], f"Scored {len(unique)} headlines across {len(groups)} stocks. {coverage} " + note_append
+        if score > 0:
+            ranks.append(dict(symbol=symbol, score=score, articles=items, side="Long"))
+    ranks.sort(key=lambda r: (-r["score"], -len(r["articles"]), r["symbol"]))
+    return ranks[:LIMIT], f"Scored {len(unique)} headlines across {len(groups)} stocks. {coverage} " + note_append
 
 class DailySimulator:
     def __init__(self, path):
@@ -716,10 +705,12 @@ class DailySimulator:
                 return
             ranks = json.loads(run["ranks"])
             prior = db.execute("SELECT COALESCE(SUM(shares*(mark-entry)),0) FROM daily_positions WHERE day<?", (day,)).fetchone()[0]
-            budget = (STARTING_CASH + prior) / max(1,len(ranks))
+            budget = (STARTING_CASH + prior) / max(1, sum(r["score"] > 0 for r in ranks))
             for r in ranks:
                 symbol = r["symbol"]
                 existing = db.execute("SELECT opened FROM daily_positions WHERE day=? AND symbol=?", (day,symbol)).fetchone()
+                if not existing and not r["score"] > 0:
+                    continue
                 stamp_now = clock()
                 if stamp_now >= end.timestamp() or (not existing and stamp_now >= deadline.timestamp()):
                     continue
@@ -742,9 +733,12 @@ class DailySimulator:
                     shares = math.floor(budget / price * 1_000_000) / 1_000_000
                     if not existing and stamp >= run["ready"] and received < deadline.timestamp() and shares > 0:
                         db.execute("INSERT OR IGNORE INTO daily_positions VALUES(?,?,?,?,?,?,?,NULL)",
-                                   (day,symbol,shares if r["score"] > 0 else -shares,price,stamp,price,stamp))
-                    updated = db.execute("""UPDATE daily_positions SET mark=?,marked=?
-                        WHERE day=? AND symbol=? AND closed IS NULL AND marked<?""", (price,stamp,day,symbol,stamp))
+                                   (day,symbol,shares,price,stamp,price,stamp))
+                    updated = db.execute("""UPDATE daily_positions SET mark=?,marked=?,
+                            closed=CASE WHEN (shares>0 AND ?<=ROUND(entry*0.90,2))
+                                          OR (shares<0 AND ?>=ROUND(entry*1.10,2)) THEN ? END
+                        WHERE day=? AND symbol=? AND closed IS NULL AND marked<?""",
+                        (price,stamp,price,price,stamp,day,symbol,stamp))
                     if updated.rowcount or not existing:
                         self._save_equity(db, received)
 

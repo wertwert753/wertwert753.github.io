@@ -16,12 +16,13 @@ from .model import rank
 @dataclass
 class Account:
     cash: float
-    positions: dict = field(default_factory=dict)  # symbol -> [whole shares, average unit cost]
+    positions: dict = field(default_factory=dict)  # symbol -> [shares, average unit cost]
     pending: dict = field(default_factory=dict)
     exits: dict = field(default_factory=dict)
     last_day: str = ""
     opened_on: dict = field(default_factory=dict)
     defensive: bool = False
+    stop_lots: dict = field(default_factory=dict)  # symbol -> [quantity, trigger] lots
 
 
 def quote(market, symbol, day, opening):
@@ -75,13 +76,26 @@ def trade(account, cfg, day, signal_day, symbol, change, price, reason):
     fill = price * (1 + slip if change > 0 else 1 - slip)
     fee = qty * fill * cfg["fee_bps"] / 10000
     before, basis = account.positions.get(symbol, [0, 0])
-    after = before + change
+    after = round(before + change, 6)
     realized = 0.0 if change > 0 else qty * (fill - basis) - fee
-    if after < 0 or day <= signal_day:
+    if after < 0 or day < signal_day or (day == signal_day and reason != "10% stop loss"):
         raise ValueError("invalid paper fill")
     account.cash -= change * fill + fee
     if account.cash < -1e-7:
         raise ValueError("negative paper cash")
+    lots = account.stop_lots.setdefault(symbol, [[before, round(basis * 0.9, 2)]] if before else [])
+    if change > 0:
+        lots.append([qty, round(fill * 0.9, 2)])
+    else:
+        remaining = qty
+        while remaining > 0 and lots:
+            used = min(remaining, lots[0][0])
+            lots[0][0] = round(lots[0][0] - used, 6)
+            remaining = round(remaining - used, 6)
+            if not lots[0][0]:
+                lots.pop(0)
+        if not lots:
+            account.stop_lots.pop(symbol, None)
     if after:
         avg = (before*basis + qty*fill + fee)/after if change > 0 else basis
         account.positions[symbol] = [after, avg]
@@ -94,6 +108,10 @@ def trade(account, cfg, day, signal_day, symbol, change, price, reason):
     return dict(date=day, signal_date=signal_day, symbol=symbol, action=action, quantity=qty,
                 open_price=price, fill_price=fill, fee=fee, slippage_cost=qty*abs(fill-price),
                 realized_pnl=realized, reason=reason)
+
+
+def affordable_shares(budget, price):
+    return math.floor(max(0., budget) / price * 1_000_000) / 1_000_000
 
 
 def execute(account, market, cfg, day):
@@ -118,7 +136,7 @@ def execute(account, market, cfg, day):
         elif plan and s not in frozen:
             if s in targets and not excluded:
                 if bar:
-                    desired[s] = math.floor(budget * targets[s] / bar[0])
+                    desired[s] = affordable_shares(budget * targets[s], bar[0])
                 else:
                     notices.append((s, "reweight skipped: missing execution open"))
             else:
@@ -148,8 +166,8 @@ def execute(account, market, cfg, day):
             continue
         sector = market.universe[s].sector if s != BOND else None
         room = max(0.0, cfg["max_sector"]*budget - sector_values[sector]) if sector else budget
-        qty = min(desired[s]-current, math.floor(room/price),
-                  math.floor(account.cash / (price*(1+slip)*(1+fee))))
+        qty = min(desired[s]-current, affordable_shares(room, price),
+                  affordable_shares(account.cash, price*(1+slip)*(1+fee)))
         if qty > 0:
             fills.append(trade(account, cfg, day, plan["day"], s, qty, price, plan.get("reason","rebalance")))
             sector_values[sector] += qty*price
@@ -157,10 +175,33 @@ def execute(account, market, cfg, day):
     return fills, notices
 
 
+def apply_stops(account, market, cfg, day, bar_index):
+    fills = []
+    for symbol, (qty, basis) in list(account.positions.items()):
+        bar = market.prices[symbol].on(day)
+        if not bar:
+            continue
+        mark = bar[bar_index]
+        lots = account.stop_lots.setdefault(symbol, [[qty, round(basis * 0.9, 2)]])
+        hit = [lot for lot in lots if mark <= lot[1]]
+        if hit:
+            account.stop_lots[symbol] = hit + [lot for lot in lots if mark > lot[1]]
+            fills.append(trade(account, cfg, day, day, symbol, -round(sum(q for q, _ in hit), 6),
+                               mark, "10% stop loss"))
+    return fills
+
+
 def session(account, market, cfg, day):
     if day <= account.last_day:
         raise ValueError("sessions must advance in time")
-    fills, notices = execute(account, market, cfg, day)
+    fills = apply_stops(account, market, cfg, day, 0)
+    for fill in fills:
+        account.pending.get("targets", {}).pop(fill["symbol"], None)
+        if account.pending:
+            account.pending.setdefault("frozen", []).append(fill["symbol"])
+    rebalances, notices = execute(account, market, cfg, day)
+    fills.extend(rebalances)
+    fills.extend(apply_stops(account, market, cfg, day, 1))
     ratings = rank(market, cfg, day)
     defensive = is_defensive(market, cfg, day)
     transition = defensive != account.defensive

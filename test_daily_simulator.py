@@ -80,7 +80,7 @@ class DailySimulatorTests(unittest.TestCase):
             self.assertEqual(history[-1]["value"], snapshot["equity"])
             self.assertAlmostEqual(snapshot["equity"], 519.99998)
 
-    def test_daily_paper_long_and_short_share_budget_and_close(self):
+    def test_daily_paper_only_allocates_to_positive_scores(self):
         now = datetime(2026, 12, 3, 9, 31, tzinfo=EASTERN)
         with tempfile.TemporaryDirectory() as directory:
             sim = DailySimulator(Path(directory) / "test.db")
@@ -92,8 +92,20 @@ class DailySimulatorTests(unittest.TestCase):
                 sim.step(lambda: now.replace(hour=16).timestamp())
             with closing(sim.connect()) as db:
                 shares = dict(db.execute("SELECT symbol,shares FROM daily_positions WHERE closed IS NOT NULL"))
-            self.assertEqual(shares, {"UP":5,"DOWN":-5})
-            self.assertEqual(sim.snapshot()["equity"],575)
+            self.assertEqual(shares, {"UP":10})
+            self.assertEqual(sim.snapshot()["equity"],550)
+
+    def test_stop_exits_at_observed_gap_and_stays_closed(self):
+        now = datetime(2026, 12, 3, 9, 31, tzinfo=EASTERN).timestamp()
+        with tempfile.TemporaryDirectory() as directory:
+            sim = DailySimulator(Path(directory) / "test.db")
+            ranks = [dict(symbol="UP", score=75)]
+            for offset, mark in [(0,100), (60,90.01), (120,87), (180,105)]:
+                tick = now + offset
+                with patch("daily_simulator.research", return_value=(ranks,"ok")), patch.object(sim,"quote",return_value=(tick,mark)):
+                    sim.step(lambda: tick)
+            with closing(sim.connect()) as db:
+                self.assertEqual(tuple(db.execute("SELECT mark,closed FROM daily_positions").fetchone()), (87,now+120))
 
     def test_market_closures(self):
         self.assertIsNone(session(date(2026, 11, 26)))
@@ -113,10 +125,10 @@ class DailySimulatorTests(unittest.TestCase):
         articles = [dict(article_id=str(i), symbol=s, title="Headline", published_at="now",
                          publisher="Publisher", source="Most popular", url="") for i, s in enumerate(["A","A","B","C"])]
         scores = {str(i): {"score": v} for i, v in enumerate([70, 10, 60, -10])}
-        with patch("daily_simulator.discover_articles", return_value=(articles, "ok")), patch(
+        with patch("daily_simulator.discover_articles", return_value=(articles, "ok")), patch("daily_simulator.earnings_and_financials_score", return_value=0), patch("daily_simulator.sector_trend", return_value=0), patch(
                 "daily_simulator.score_articles", return_value=scores):
             ranks, _ = research()
-        self.assertEqual([(r["symbol"], r["score"]) for r in ranks], [("B",60), ("A",40), ("C",-10)])
+        self.assertEqual([(r["symbol"], r["score"]) for r in ranks], [("B",18), ("A",12)])
         self.assertEqual(len(ranks[1]["articles"]), 2)
 
     def test_large_batch_scores_every_distinct_headline_before_selecting_positions(self):
@@ -126,9 +138,9 @@ class DailySimulatorTests(unittest.TestCase):
         def score(batch):
             self.assertEqual(len(batch), 1200)
             return {row["article_id"]: {"score": int(row["symbol"][3:]) - 3} for row in batch}
-        with patch("daily_simulator.discover_articles", return_value=(articles, "coverage")), patch(
+        with patch("daily_simulator.discover_articles", return_value=(articles, "coverage")), patch("daily_simulator.earnings_and_financials_score", return_value=0), patch("daily_simulator.sector_trend", return_value=0), patch(
                 "daily_simulator.score_articles", side_effect=score):
             ranked, note = research()
-        self.assertEqual([r["symbol"] for r in ranked], ["STK39","STK38","STK37","STK0","STK1"])
-        self.assertEqual([r["side"] for r in ranked], ["Long","Long","Long","Short","Short"])
+        self.assertEqual([r["symbol"] for r in ranked], ["STK39","STK38","STK37","STK36","STK35"])
+        self.assertEqual([r["side"] for r in ranked], ["Long"] * 5)
         self.assertIn("1200 headlines across 40 stocks", note)

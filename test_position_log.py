@@ -26,7 +26,7 @@ class PositionLogTests(unittest.TestCase):
         self.service._simulator(self.service.settings, signals, {s: 10 for s in signals})
 
     def test_manual_row_close_only_removes_selected_simulator_position(self):
-        self.simulate(AAA="BUY", BBB="SELL")
+        self.simulate(AAA="BUY", BBB="BUY")
         self.service.close_all_positions("BBB")
         self.assertEqual([p["symbol"] for p in self.service._sim_positions(self.service.settings)], ["AAA"])
         self.assertEqual(self.service.close_all_positions("BBB"), ["No matching open positions."])
@@ -55,25 +55,25 @@ class PositionLogTests(unittest.TestCase):
                          [("BBB","Buy to Close",2),("AAA","Sell to Close",2)])
 
     def test_signal_manual_and_end_of_day_closes(self):
-        self.simulate(AAA="BUY", BBB="SELL")
-        self.simulate(AAA="BUY", BBB="SELL")
+        self.simulate(AAA="BUY", BBB="BUY")
+        self.simulate(AAA="BUY", BBB="BUY")
         self.now = self.now.replace(minute=1)
         self.simulate(AAA="SELL")
         self.service.market_prices = {"BBB": 9}
         self.service.close_all_positions()
         self.service.close_all_positions()
         self.now = self.now.replace(minute=2)
-        self.simulate(CCC="SELL")
+        self.simulate(CCC="BUY")
         self.now = self.now.replace(hour=15, minute=46)
         self.simulate()
         self.simulate()
         lines = self.log.read_text().splitlines()
         self.assertEqual([line.split()[2:5] for line in lines], [
-            ["POSITION_OPENED", "LONG", "AAA"], ["POSITION_OPENED", "SHORT", "BBB"],
-            ["POSITION_CLOSED", "LONG", "AAA"], ["POSITION_CLOSED", "SHORT", "BBB"],
-            ["POSITION_OPENED", "SHORT", "CCC"], ["POSITION_CLOSED", "SHORT", "CCC"],
+            ["POSITION_OPENED", "LONG", "AAA"], ["POSITION_OPENED", "LONG", "BBB"],
+            ["POSITION_CLOSED", "LONG", "AAA"], ["POSITION_CLOSED", "LONG", "BBB"],
+            ["POSITION_OPENED", "LONG", "CCC"], ["POSITION_CLOSED", "LONG", "CCC"],
         ])
-        self.assertIn("realized_pnl=10.00 source=manual", lines[3])
+        self.assertIn("realized_pnl=-10.00 source=manual", lines[3])
         self.assertIn("source=end_of_day", lines[-1])
 
     def test_log_recovery_and_rolled_back_trade(self):

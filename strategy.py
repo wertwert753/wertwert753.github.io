@@ -187,20 +187,19 @@ def run_csv_backtest(prices: pd.DataFrame, starting_cash: float, amplitude: int,
                 if symbol in positions or symbol not in last_prices:
                     continue
                 sig = signals[symbol].loc[ts]
-                if sig is None or not (bool(sig.buy_signal) or bool(sig.sell_signal)):
+                if sig is None or not bool(sig.buy_signal):
                     continue
-                direction = 1 if bool(sig.buy_signal) else -1
                 mark = last_prices[symbol]
                 market_value = sum(p["qty"] * last_prices.get(s, p["entry"]) for s, p in positions.items())
                 equity = cash + market_value
                 allocation = min(cash, equity * max_allocation_pct / 100)
-                fill = mark * (1 + direction * slippage_bps / 10000)
-                qty = math.floor(max(0, allocation - fee_per_order) / fill)
-                if qty < 1:
+                fill = mark * (1 + slippage_bps / 10000)
+                qty = math.floor(max(0, allocation - fee_per_order) / fill * 1_000_000) / 1_000_000
+                if qty <= 0:
                     continue
-                cash -= direction * qty * fill + fee_per_order
-                positions[symbol] = {"qty": direction * qty, "entry": fill, "entry_time": str(ts),
-                                     "stop": fill * (1 - direction * stop_pct / 100)}
+                cash -= qty * fill + fee_per_order
+                positions[symbol] = {"qty": qty, "entry": fill, "entry_time": str(ts),
+                                     "stop": fill * (1 - stop_pct / 100)}
 
         market_value = sum(p["qty"] * last_prices.get(s, p["entry"]) for s, p in positions.items())
         unrealized = sum((last_prices.get(s, p["entry"]) - p["entry"]) * p["qty"] for s, p in positions.items())

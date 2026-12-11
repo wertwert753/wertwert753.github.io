@@ -82,12 +82,13 @@ class FeedTests(unittest.TestCase):
         service = TradingService(self.path)
         service.feed._store([("AAA", seconds, 60, 10, 12, 9, 11, 3) for seconds in (1, 5, 15)])
         with sqlite3.connect(self.path) as db:
-            db.execute("INSERT INTO sandbox_sim_positions VALUES('Sandbox:simulator','SIM',1,10,10,'test')")
+            db.execute("INSERT INTO sandbox_sim_positions VALUES('Sandbox:simulator','SIM',1,10,10,'test',NULL)")
         with patch("trading_service.datetime") as clock:
             clock.now.side_effect = lambda tz: pd.Timestamp(100, unit="s", tz="UTC").tz_convert(tz).to_pydatetime()
             broker = Mock()
             broker.get_balances.return_value = {}
             broker.get_orders.return_value = []
+            broker.live_orders.return_value = []
             broker.get_positions.return_value = [{"symbol": "LIVE", "quantity": 1}]
             service.environment, service.account_number, service.client = "Production", "acct", broker
             for mode in ("Production", "Sandbox"):
@@ -122,7 +123,7 @@ class FeedTests(unittest.TestCase):
 
         service.production_holdings = ["LIVE", custom[0]]
         with sqlite3.connect(self.path) as db:
-            db.execute("INSERT INTO sandbox_sim_positions VALUES('Sandbox:simulator','SIM',1,10,10,'test')")
+            db.execute("INSERT INTO sandbox_sim_positions VALUES('Sandbox:simulator','SIM',1,10,10,'test',NULL)")
         self.assertEqual(service.update_subscriptions(), ["LIVE", custom[0], "SIM", *custom[1:48]])
         self.assertEqual(service.deferred_symbols, custom[48:50])
         self.assertEqual(list(service.feed.symbols), service.observed_symbols)

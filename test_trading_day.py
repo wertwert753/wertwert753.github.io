@@ -7,6 +7,7 @@ from unittest.mock import Mock, patch
 
 import pandas as pd
 
+from tastytrade_client_orders import TastytradeClient
 from trading_service import ET, TradingService, rank_reversals, reversal_priority
 
 
@@ -101,11 +102,65 @@ class TradingDayTests(unittest.TestCase):
         self.assertEqual(next_day["positions"], [])
         self.assertEqual(next_day["simulator"]["trades"][0]["action"], "SIM_CLOSE_LONG")
 
+    def test_stop_triggers_at_threshold_without_a_signal(self):
+        self.service.configure({"stop_loss": 0.25})
+        signal = {"TEST": {"signal": "BUY", "signal_time": self.now.isoformat()}}
+        self.service._simulator(self.service.settings, signal, {"TEST": 10})
+        self.service.configure({"stop_loss": 1})
+        self.service._simulator(self.service.settings, {}, {"TEST": 9.76})
+        self.assertTrue(self.service._sim_positions(self.service.settings))
+        self.service._simulator(self.service.settings, {}, {"TEST": 9.75})
+        self.assertFalse(self.service._sim_positions(self.service.settings))
+
+    def test_protected_entry_preview_and_submit(self):
+        client = TastytradeClient("test", "test")
+        order = client.build_equity_order("TEST", "Buy to Open", 5, 10, stop_loss=0.25)
+        entry, stop = order["trigger-order"], order["orders"][0]
+        self.assertEqual((entry["order-type"], entry["price"]), ("Limit", "10.00"))
+        self.assertEqual((stop["order-type"], stop["stop-trigger"]), ("Stop", "9.75"))
+        self.assertEqual(stop["legs"][0]["action"], "Sell to Close")
+        self.assertEqual(stop["legs"][0]["quantity"], 5)
+        with patch.object(client, "_request") as request, patch.object(client, "get_orders", return_value=[]):
+            client.dry_run_order("TEST", order)
+            client.submit_order("TEST", order, confirm_live=True)
+            self.assertEqual([call.args[1] for call in request.call_args_list],
+                             ["/accounts/TEST/complex-orders/dry-run", "/accounts/TEST/complex-orders"])
+            self.assertTrue(all(call.kwargs["json_body"] == order for call in request.call_args_list))
+            stop["legs"][0]["quantity"] = 6
+            with self.assertRaises(ValueError):
+                client.submit_order("TEST", order, confirm_live=True)
+            self.assertEqual(request.call_count, 2)
+
+    def test_close_edits_only_a_matching_working_stop(self):
+        client = TastytradeClient("test", "test")
+        stop = client.build_equity_order("TEST", "Buy to Open", 5, 10, stop_loss=0.25)["orders"][0]
+        stop.update(id="123", status="Live")
+        with patch.object(client, "_request") as request:
+            with self.assertRaises(ValueError):
+                client.close_via_stop("A", stop, "TEST", 4)
+            request.assert_not_called()
+            client.close_via_stop("A", stop, "TEST", 5)
+            self.assertEqual(request.call_args.args, ("PATCH", "/accounts/A/orders/123"))
+            self.assertEqual(request.call_args.kwargs["json_body"]["order-type"], "Market")
+
+    def test_eod_closes_whole_shares_at_market(self):
+        self.now = self.now.replace(hour=15, minute=46)
+        client = Mock()
+        client.build_equity_market_close.side_effect = TastytradeClient.build_equity_market_close
+        client.dry_run_order.return_value = {"data": {}}
+        with patch.object(self.service.feed, "order_price", return_value=(10, "test")):
+            self.service._execute_orders(self.service.settings, client, "A", {},
+                                         [{"symbol": "TEST", "quantity": 5}], [], {}, {"TEST": 10}, [], {})
+        order = client.submit_order.call_args.args[1]
+        self.assertEqual(order["order-type"], "Market")
+        self.assertEqual(order["legs"][0]["action"], "Sell to Close")
+
     def test_execution_checks_signal_dates_before_long_and_short_entries(self):
         broker = Mock()
         broker.get_equity.return_value = {}
-        broker.build_equity_order.return_value = {}
-        broker.dry_run_order.return_value = {}
+        broker.build_equity_order.side_effect = TastytradeClient.build_equity_order
+        broker.submit_order.return_value = {"data": {}}
+        broker.dry_run_order.return_value = {"data": {"fee-calculation": {"total-fees": 0}}}
         self.enterContext(patch.object(self.service.feed, "order_price", return_value=(10, "Finnhub last trade")))
         self.service.auto_enabled = True
         balance = {"cash-balance": 1000, "net-liquidating-value": 1000}
@@ -122,12 +177,12 @@ class TradingDayTests(unittest.TestCase):
                     self.service._simulator(self.service.settings, signals, prices)
                     self.service._execute_orders(self.service.settings, broker, "TEST", balance, [], [],
                                                  signals, prices, [], {"TEST": frame})
-                    if stamp == fresh:
+                    if stamp == fresh and side == "BUY":
                         position, = self.service._sim_positions(self.service.settings)
                         self.assertEqual(position["quantity"] > 0, side == "BUY")
                         broker.submit_order.assert_called_once()
                         self.assertEqual(broker.build_equity_order.call_args.args[1],
-                                         "Buy to Open" if side == "BUY" else "Sell to Open")
+                                         "Buy to Open")
                     else:
                         self.assertEqual(self.service._sim_positions(self.service.settings), [])
                         broker.dry_run_order.assert_not_called()

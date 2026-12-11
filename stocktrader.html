@@ -470,11 +470,11 @@ tr:last-child td { border-bottom: 0; }
         <button id="daily-paper-tab" aria-pressed="true" onclick="selectDaily('paper')">Paper</button>
         <button id="daily-live-tab" aria-pressed="false" onclick="selectDaily('live')">Production</button>
     </nav>
-    <p id="daily-paper-desc">$500 starting balance. At 9:00 a.m. Eastern, trending, popular, and recent business headlines identify stocks for research. Up to five equal-sized positions go long on the strongest positive scores. Paper positions use fractional shares.
+    <p id="daily-paper-desc">$500 starting balance. At 9:00 a.m. Eastern, trending, popular, and recent business headlines identify stocks for research. Up to five equal-sized positions go long on the strongest positive scores. Paper positions use fractional shares and close when an observed price falls 10% from entry.
     Entries require a fresh trade between 9:30 and 10:00 a.m. Positions settle at session close using the Yahoo daily close when available, or the last saved session price.</p>
     <section id="daily-live-controls" class="panel" hidden>
         <h2>Production account</h2>
-        <p>Reserve dollars from the shared tastytrade account. Morning entries buy positive-scoring stocks and sell short negative-scoring stocks that tastytrade lists as easy to borrow. Both use whole-share limit orders. Closing starts five minutes before the scheduled market close.</p>
+        <p>Reserve dollars from the shared tastytrade account. Morning entries buy whole shares with a broker-held sell stop 10% below the entry limit. Closing starts five minutes before the scheduled market close.</p>
         <button id="daily-connect" class="btn btn-secondary" onclick="dailyControl('connect')">Connect tastytrade</button>
         <div id="daily-live-settings" hidden>
             <label for="daily-reserve">Dollar reserve</label>
@@ -672,7 +672,7 @@ const definitions = [
     ["max_order_notional","Maximum order ($)","number",25,10000,100],
     ["max_gap_pct","Maximum last-trade gap (%)","number",.1,5,.5],
     ["daily_loss_pct","Daily loss limit (%)","number",.5,10,2],
-    ["stop_loss", "Stop Loss ($)", "number",0,100,.01]
+    ["stop_loss", "Stop loss ($ per share)", "number",.01,100,.01]
 ];
 
 function buildControls() {
@@ -911,10 +911,11 @@ async function liveAction(action) {
             const p = await call(path + action, action === "rotation" ? {} : {symbol:$("lt-order-symbol").value});
             liveToken = p.token;
             $("lt-confirm-details").textContent = p.account + " · " + p.action + " " + p.quantity + " " + p.symbol +
-                " at a " + money(p.price) + " day limit · " + money(p.notional) + " notional · " + money(p.fees) +
-                " estimated fees · Model close " + p.signal_date + " · " + p.regime + " allocation";
+                (p.edits_stop ? " at market (reference " + money(p.price) + ")" : " at a " + money(p.price) + " day limit") + " · " + money(p.notional) + " notional · " + money(p.fees) +
+                " estimated fees · Model close " + p.signal_date + " · " + p.regime + " allocation" +
+                (p.stop_trigger ? " · Broker-held stop at " + money(p.stop_trigger) : "");
             $("lt-confirm-form").hidden = false;
-            note.textContent = "Broker dry run passed. Preview expires in two minutes.";
+            note.textContent = p.edits_stop ? "This close converts the existing protective stop to a market sell. Preview expires in two minutes." : "Broker dry run passed. Preview expires in two minutes.";
             return;
         }
         if (action === "submit") {

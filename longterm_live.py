@@ -101,7 +101,22 @@ def candidate(service, market, cfg, symbol, view, now=None):
 def preflight(service, proposal, view):
     c, a = service.longterm_client, service.longterm_account
     p = proposal
-    order = c.build_equity_order(p["symbol"], p["action"], p["quantity"], p["price"], source=SOURCE)
+    order = c.build_equity_order(p["symbol"], p["action"], p["quantity"], p["price"], source=SOURCE,
+                                 stop_loss=p["price"] / 10 if p["action"] == "Buy to Open" else None)
+    if p["action"] == "Sell to Close" and view.get("stops", {}).get(p["symbol"]):
+        requested = p["quantity"]
+        choices = {0: []}
+        for stop in view["stops"][p["symbol"]]:
+            leg = stop["legs"][0]
+            size = int(float(leg.get("remaining-quantity", leg["quantity"])))
+            if size <= 0:
+                continue
+            for total, edits in list(choices.items()):
+                if total + size <= requested:
+                    choices.setdefault(total + size, edits + [(stop, size)])
+            if requested in choices:
+                return {"stop-edits": choices[requested]}, requested * p["price"], 0.
+        raise ValueError("The requested reduction would split a protected lot. Its broker-held stop is still working.")
     result = c.dry_run_order(a, order)["data"]
     if result.get("errors") or result.get("warnings"):
         raise ValueError("Tastytrade dry run blocked the order: " + str(result.get("errors") or result["warnings"]))
@@ -129,7 +144,9 @@ def preview(service, market, cfg, symbol=None):
     order, notional, fees = preflight(service, p, view)
     token = uuid.uuid4().hex
     service.longterm_preview = (token, time.monotonic()+120, service.longterm_account, p, order, fees, view["pct"])
-    return dict(**p, account=service.longterm_account, notional=notional, fees=fees, token=token)
+    return dict(**p, account=service.longterm_account, notional=notional, fees=fees, token=token,
+                stop_trigger=order["orders"][0]["stop-trigger"] if "trigger-order" in order else None,
+                edits_stop="stop-edits" in order)
 
 
 def submit(service, market, cfg, token, phrase):
@@ -142,6 +159,13 @@ def submit(service, market, cfg, token, phrase):
     if account != service.longterm_account or pct != view["pct"] or candidate(service, market, cfg, expected["symbol"], view) != expected:
         raise ValueError("The account, target or budget changed. Preview again.")
     c = service.longterm_client
+    if "stop-edits" in order:
+        current, _, _ = preflight(service, expected, view)
+        if current != order:
+            raise ValueError("The protective orders changed. Preview the close again.")
+        for stop, size in order["stop-edits"]:
+            c.close_via_stop(account, stop, expected["symbol"], size, source=SOURCE + "Stop")
+        return {"external_id": order["stop-edits"][0][0]["external-identifier"], "status": "Close requested"}
     result = c.dry_run_order(account, order)["data"]
     actual_fees = abs(amount((result.get("fee-calculation") or {}).get("total-fees")))
     notional = expected["quantity"]*expected["price"]
@@ -150,5 +174,5 @@ def submit(service, market, cfg, token, phrase):
         raise ValueError("Tastytrade preflight or the current budget no longer matches this preview.")
     service.capital.send(c, account, "longterm", order, expected["quantity"], notional+actual_fees,
                          confirm_live=True, max_order_notional=notional)
-    return {"external_id":order["external-identifier"], "status":"Submitted; awaiting broker reconciliation"}
+    return {"external_id":order.get("trigger-order", order)["external-identifier"], "status":"Submitted; awaiting broker reconciliation"}
 
