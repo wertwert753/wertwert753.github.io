@@ -107,7 +107,7 @@ class TradingService:
         self.settings = {
             "environment": "Sandbox", "interval": "5m", "period": "7d",
             "amplitude": 2, "channel_deviation": 2.0, "initial_capital": 500.0,
-            "sim_allocation_pct": 5, "allocation_pct": 5,
+            "sim_allocation_pct": 10, "allocation_pct": 10,
             "max_portfolio_pct": 50, "max_order_notional": 100.0,
             "max_gap_pct": 0.5, "daily_loss_pct": 2.0, "stop_loss": .01,
             "symbols": [], "periods": {"1s": ["1m", "5m", "7d"], "5s": ["1m", "5m", "15m", "7d"],
