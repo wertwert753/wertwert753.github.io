@@ -37,7 +37,7 @@ async def refresh_worker():
                 await asyncio.to_thread(service.refresh)
         except Exception as exc:
             service.last_error = f"Refresh failed: {exc}"
-        await asyncio.sleep(max(0, 15 - (asyncio.get_running_loop().time() - started)))
+        await asyncio.sleep(max(0, 5 - (asyncio.get_running_loop().time() - started)))
 
 
 async def sentiment_worker():
