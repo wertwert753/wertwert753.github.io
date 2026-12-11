@@ -101,8 +101,7 @@ def candidate(service, market, cfg, symbol, view, now=None):
 def preflight(service, proposal, view):
     c, a = service.longterm_client, service.longterm_account
     p = proposal
-    order = c.build_equity_order(p["symbol"], p["action"], p["quantity"], p["price"], source=SOURCE,
-                                 stop_loss=p["price"] / 10 if p["action"] == "Buy to Open" else None)
+    order = c.build_equity_order(p["symbol"], p["action"], p["quantity"], p["price"], source=SOURCE)
     if p["action"] == "Sell to Close" and view.get("stops", {}).get(p["symbol"]):
         requested = p["quantity"]
         choices = {0: []}

@@ -11,7 +11,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from stocktrader_longterm.data import Company, Market, ROOT, Series, settings
-from stocktrader_longterm.engine import Account, allocation, apply_stops, execute, performance, session, trade
+from stocktrader_longterm.engine import Account, allocation, execute, performance, session, trade
 from stocktrader_longterm.model import fundamental, headline_score, latest_halftrend, news_score, rank, snapshot
 from stocktrader_longterm.defense import BOND, is_defensive
 from stocktrader_longterm.runner import backtest, inspect_account, paper
@@ -22,17 +22,6 @@ class ResearchTests(unittest.TestCase):
     def setUpClass(cls):
         cls.cfg = settings(ROOT/"config.json")
         cls.market = Market(ROOT/"sample", cls.cfg)
-
-    def test_paper_stop_triggers_only_the_exposed_lot(self):
-        account = Account(1000)
-        cfg = dict(self.cfg, slippage_bps=0, fee_bps=0)
-        for price in (50, 100):
-            trade(account, cfg, "2024-05-01", "2024-04-30", "ABC", 1, price, "entry")
-        market = SimpleNamespace(prices={"ABC": Series([("2024-05-02", (90.01, 87))])})
-        self.assertFalse(apply_stops(account, market, cfg, "2024-05-02", 0))
-        fill, = apply_stops(account, market, cfg, "2024-05-02", 1)
-        self.assertEqual((fill["quantity"], fill["fill_price"]), (1,87))
-        self.assertEqual(account.stop_lots["ABC"], [[1,45]])
 
     def test_defensive_rotation_and_recovery_at_next_open(self):
         market = copy.copy(self.market)

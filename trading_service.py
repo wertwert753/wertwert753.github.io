@@ -105,7 +105,7 @@ class TradingService:
         self.last_error = ""
         self.market_prices = {}
         self.settings = {
-            "environment": "Sandbox", "interval": "5s", "period": "7d",
+            "environment": "Sandbox", "interval": "15m", "period": "7d",
             "amplitude": 2, "channel_deviation": 2.0, "initial_capital": 500.0,
             "sim_allocation_pct": 20, "allocation_pct": 5,
             "max_portfolio_pct": 50, "max_order_notional": 100.0,

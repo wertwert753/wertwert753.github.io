@@ -114,20 +114,17 @@ class FundingTests(unittest.TestCase):
         result = submit(self.svc, self.market, self.cfg, p["token"], "ENABLE LIVE TRADING")
         return self.b.orders[result["external_id"]]
 
-    def test_longterm_protected_fill_returns_cash_to_longterm(self):
+    def test_longterm_entry_uses_whole_shares_without_stop(self):
         entry = self.order()
-        stop = self.b.brackets[entry["external-identifier"]]["orders"][0]
-        self.assertEqual(stop["stop-trigger"], "18.00")
-        size = entry["legs"][0]["quantity"]
-        entry.update(status="Filled")
-        entry["legs"][0]["fills"] = [{"quantity": size, "fill-price": 20}]
-        stop.update(status="Filled", id="2")
-        stop["legs"][0]["fills"] = [{"quantity": size, "fill-price": 17.80}]
-        self.b.orders[stop["external-identifier"]] = stop
-        view = self.view()
-        self.assertFalse(view["owned"])
-        self.assertFalse(view["pending"])
-        self.assertAlmostEqual(view["ledger_cash"], 2000 - 2.20 * size)
+        self.assertEqual(entry["order-type"], "Limit")
+        self.assertIsInstance(entry["legs"][0]["quantity"], int)
+        self.assertFalse(self.b.brackets)
+        client = TastytradeClient("test", "test", base_url="https://api.tastyworks.com")
+        self.assertEqual(client._order_route(entry)[0], "orders")
+        with self.assertRaises(ValueError):
+            client._order_route(dict(entry, source="StockTrader/Daily"))
+        with self.assertRaises(ValueError):
+            client._order_route(dict(entry, source="StockTrader/2.0"))
 
     def test_midweek_order_uses_latest_daily_signal_and_limit_price(self):
         self.market.days = ["2024-05-03", "2024-05-06", "2024-05-07"]

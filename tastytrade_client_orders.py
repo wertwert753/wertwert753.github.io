@@ -199,6 +199,8 @@ class TastytradeClient:
             order["price-effect"] = "Credit" if action == "Sell to Close" else "Debit"
             order["legs"][0]["quantity"] = int(quantity)
         if stop_loss is not None:
+            if source == "StockTrader/LongTerm":
+                raise ValueError("Long-term entries use a limit buy without a stop loss.")
             if action != "Buy to Open" or fractional_notional:
                 raise ValueError("A protected entry requires a whole-share limit buy.")
             try:
@@ -245,11 +247,16 @@ class TastytradeClient:
         if "type" not in payload:
             leg = self._validate_equity_leg(payload)
             if self.is_production and leg["action"] == "Buy to Open":
-                raise ValueError("Live entries require a whole-share buy with an attached broker-held sell stop.")
+                qty = float(leg.get("quantity", 0))
+                if not (payload.get("source") == "StockTrader/LongTerm" and payload.get("order-type") == "Limit"
+                        and qty.is_integer() and qty > 0 and "value" not in payload):
+                    raise ValueError("Intraday and Daily Trader live entries require an attached broker-held stop.")
             return "orders", payload
         if payload.get("type") != "OTO" or len(payload.get("orders", [])) != 1:
             raise ValueError("Only a single protective stop is supported.")
         entry, stop = payload["trigger-order"], payload["orders"][0]
+        if entry.get("source") == "StockTrader/LongTerm":
+            raise ValueError("Long-term entries use a limit buy without a stop loss.")
         buy, sell = self._validate_equity_leg(entry), self._validate_equity_leg(stop)
         qty = float(buy.get("quantity", 0))
         if not (entry.get("order-type") == "Limit" and buy["action"] == "Buy to Open"

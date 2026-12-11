@@ -19,6 +19,12 @@ DECISIONS = "date symbol score status signal trend fundamentals macro news leade
 APP_ID = 0x53544C54
 
 
+def load_account(raw):
+    state = json.loads(raw)
+    state.pop("stop_lots", None)
+    return Account(**state)
+
+
 def day_range(market, start, end):
     start, end = iso(start), iso(end)
     if start > end or start < market.days[0] or end > market.days[-1]:
@@ -110,7 +116,7 @@ def paper(market, cfg, start, end, path):
         if row:
             if identity != row[0]:
                 raise ValueError("account dataset or settings changed; use a new account for this model")
-            account = Account(**json.loads(row[1]))
+            account = load_account(row[1])
             if start and start != db.execute("SELECT MIN(date) FROM equity").fetchone()[0]:
                 raise ValueError("--start applies to account creation; omit it when advancing")
             if end < account.last_day:
@@ -148,7 +154,7 @@ def inspect_account(path, journal=False, limit=20, *, include_journal=False):
         raw = db.execute("SELECT identity,state FROM account WHERE id=1").fetchone()
         if not raw:
             raise ValueError("empty account")
-        state = Account(**json.loads(raw["state"]))
+        state = load_account(raw["state"])
         meta, _ = json.loads(raw["identity"])
         point = dict(db.execute("SELECT * FROM equity ORDER BY date DESC LIMIT 1").fetchone())
         account = dict(dataset=meta["name"], currency=meta["currency"], **point,
