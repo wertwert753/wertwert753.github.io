@@ -100,7 +100,7 @@ def longterm_router(local_access, service=None):
             return paper(market, cfg, dates.start.isoformat() if dates.start else None,
                          dates.through.isoformat(), account_path())
 
-    @router.post("/backtest", dependencies=[Depends(require_local)])
+    @router.post("/backtest")
     def simulate(dates: ReplayDates):
         with model_errors():
             market, cfg = model_inputs(backtest=True)

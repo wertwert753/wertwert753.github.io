@@ -16,13 +16,13 @@ Set `FINNHUB_API_KEY` in the environment or in `finnhub.env` beside `stocktrader
 python stocktrader.py
 ```
 
-Open `http://127.0.0.1:8765` for full controls on the host computer. The service listens on all interfaces by default. Other devices on the trusted local network have view-only access. Set `STOCKTRADER_HOST` or `STOCKTRADER_PORT` to change the listener.
+Open `http://127.0.0.1:8765` for full controls on the host computer. The service listens on all interfaces by default. Other devices on the trusted local network can view the dashboard and run long-term backtests. Set `STOCKTRADER_HOST` or `STOCKTRADER_PORT` to change the listener.
 
 ## Long-term investing
 
 The **Long-Term** tab opens the five-factor investment model. **Rankings** scores the global universe at a selected close. **Paper portfolio** creates or advances the same simulated account used by the long-term CLI and displays its holdings and recent fills. **Backtest** compares a date range with both configured benchmarks. Running a backtest leaves the paper account untouched. The bundled dataset is synthetic, and the tab displays its name and last available date.
 
-From the host, use the paper and backtest controls in either dashboard environment. View-only users can inspect rankings and the paper portfolio. To use your own dated inputs, set `STOCKTRADER_LONGTERM_DATA`, `STOCKTRADER_LONGTERM_CONFIG`, or `STOCKTRADER_LONGTERM_ACCOUNT` before starting StockTrader. By default the account is `stocktrader_longterm/output/paper.sqlite3`. The [long-term model guide](stocktrader_longterm/README.md) describes the input formats and scoring rules.
+In either dashboard environment, local and remote users can run backtests and inspect rankings and the paper portfolio. Advancing the paper account requires host access. To use your own dated inputs, set `STOCKTRADER_LONGTERM_DATA`, `STOCKTRADER_LONGTERM_CONFIG`, or `STOCKTRADER_LONGTERM_ACCOUNT` before starting StockTrader. By default the account is `stocktrader_longterm/output/paper.sqlite3`. The [long-term model guide](stocktrader_longterm/README.md) describes the input formats and scoring rules.
 
 ### Separate strategy funds
 

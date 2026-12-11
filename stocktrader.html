@@ -1031,8 +1031,6 @@ async function loadLongTerm(asOf) {
         $("lt-rank-note").textContent += d.defensive
             ? " · Defensive allocation: exit long-term stocks. " + (d.bond_quoted ? "Target " + Math.round(100*d.bond_weight) + "% " + d.bond_symbol + "." : "Hold cash until a bond quote is available.")
             : " · Equity allocation active.";
-        $("lt-replay-form").hidden = !d.can_run;
-        if (!d.can_run) $("lt-replay-note").textContent = "Run a backtest on the StockTrader host.";
         $("lt-workspace").hidden = false;
         longTermData = d;
     } catch (error) {

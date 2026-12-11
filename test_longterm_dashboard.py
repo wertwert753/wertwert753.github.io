@@ -41,11 +41,14 @@ class LongTermTabTests(unittest.TestCase):
         self.assertEqual(self.client.get("/api/longterm/portfolio").json(), {"account": None, "journal": []})
         self.assertFalse(self.account.exists())
 
-    def test_remote_simulation_actions_are_rejected(self):
+    def test_remote_client_can_backtest_and_paper_writes_require_local_access(self):
         self.local = False
-        for route, dates in (("backtest", {"start": "2024-05-01", "end": "2024-05-03"}),
-                             ("paper", {"through": "2024-05-03"})):
-            self.assertEqual(self.client.post("/api/longterm/"+route, json=dates).status_code, 403)
+        dates = {"start": "2024-05-01", "end": "2024-05-03"}
+        result = self.client.post("/api/longterm/backtest", json=dates)
+        self.assertEqual(result.status_code, 200)
+        self.assertEqual(result.json()["curve"][-1]["date"], dates["end"])
+        paper = self.client.post("/api/longterm/paper", json={"through": dates["end"]})
+        self.assertEqual(paper.status_code, 403)
         self.assertFalse(self.account.exists())
 
     def test_backtest_and_resumed_paper_portfolio_match(self):
