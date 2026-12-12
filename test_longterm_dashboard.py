@@ -51,6 +51,50 @@ class LongTermTabTests(unittest.TestCase):
         self.assertEqual(paper.status_code, 403)
         self.assertFalse(self.account.exists())
 
+    def test_research_matches_rankings_and_reports_risk_at_selected_close(self):
+        day = "2024-05-05"
+        params = {"symbol": " nvda ", "as_of": day}
+        result = self.client.get("/api/longterm/research", params=params)
+        result.raise_for_status()
+        data = result.json()
+        rankings = self.client.get("/api/longterm/rankings", params={"as_of": day}).json()
+        ranked = next(r for r in rankings["ratings"] if r["symbol"] == "NVDA")
+        self.assertEqual(data["rating"]["total"], ranked["total"])
+        self.assertEqual(data["signal"], ranked["signal"])
+        self.assertEqual(data["as_of"], "2024-05-03")
+        self.assertEqual([r["symbol"] for r in data["risks"]], ["NVDA", "ACWI"])
+        for risk in data["risks"]:
+            self.assertEqual(risk["quote_day"], data["as_of"])
+            self.assertGreater(risk["annualized_volatility"], 0)
+            self.assertGreaterEqual(risk["downside_20d"], 0)
+            self.assertTrue(0 <= risk["next_stress_probability"] <= 1)
+        params["as_of"] = rankings["first"]
+        early = self.client.get("/api/longterm/research", params=params).json()
+        self.assertIsNone(early["rating"]["total"])
+        self.assertIsNone(early["risks"][0]["downside_20d"])
+        self.assertFalse(self.account.exists())
+
+    @patch("longterm_dashboard.yf.Ticker")
+    def test_research_unlisted_symbol_uses_provider_and_handles_missing_history(self, ticker):
+        import pandas as pd
+        days = pd.bdate_range(end="2015-02-20", periods=300)
+        close = [50 + i * .1 for i in range(len(days))]
+        frame = pd.DataFrame({k: close for k in ("Open", "Close", "High", "Low")}, index=days)
+        ticker.return_value.history.return_value = frame
+        params = {"symbol": " shop.to ", "as_of": "2015-02-22"}
+        response = self.client.get("/api/longterm/research", params=params)
+        response.raise_for_status()
+        data = response.json()
+        self.assertEqual(data["as_of"], "2015-02-20")
+        self.assertTrue(data["price_only"])
+        self.assertIsNotNone(data["rating"]["trend"])
+        self.assertIsNone(data["rating"]["total"])
+        self.assertEqual([r["symbol"] for r in data["risks"]], ["SHOP.TO", "ACWI"])
+        self.assertIsNotNone(data["risks"][0]["downside_20d"])
+        ticker.return_value.history.return_value = frame.iloc[:0]
+        self.assertEqual(self.client.get("/api/longterm/research", params=params).status_code, 404)
+        self.assertFalse(self.account.exists())
+
     def test_backtest_and_resumed_paper_portfolio_match(self):
         start, end = "2024-05-01", "2024-05-08"
         replay = self.client.post("/api/longterm/backtest", json={"start": start, "end": end}).json()

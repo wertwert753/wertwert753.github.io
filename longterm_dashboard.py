@@ -1,6 +1,9 @@
 """Web access to the long-term model and its local paper account."""
 from contextlib import contextmanager
-from datetime import date
+from dataclasses import asdict
+from datetime import date, timedelta
+from math import isfinite
+import re
 import os
 from pathlib import Path
 import sqlite3
@@ -8,12 +11,14 @@ import sqlite3
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
 import requests
+import yfinance as yf
+from yfinance.exceptions import YFTickerMissingError
 import longterm_live
 from tastytrade_client_orders import TastytradeAPIError
 
-from stocktrader_longterm.data import HISTORY, Market, ROOT, default_backtest_data, settings
-from stocktrader_longterm.model import rank
-from stocktrader_longterm.defense import BOND, BOND_WEIGHT, is_defensive
+from stocktrader_longterm.data import HISTORY, Market, ROOT, Series, default_backtest_data, settings
+from stocktrader_longterm.model import rank, trend_factors
+from stocktrader_longterm.defense import BOND, BOND_WEIGHT, is_defensive, price_risk
 from stocktrader_longterm.runner import inspect_account, paper, replay
 
 
@@ -51,6 +56,53 @@ def account_path():
     return Path(os.getenv("STOCKTRADER_LONGTERM_ACCOUNT", ROOT / "output" / "paper.sqlite3"))
 
 
+def research_prices(symbol, through):
+    end = min(through + timedelta(days=1), date.today())
+    try:
+        frame = yf.Ticker(symbol).history(start=end - timedelta(days=735), end=end,
+                                          interval="1d", auto_adjust=True, raise_errors=True, timeout=12)
+    except YFTickerMissingError as exc:
+        raise HTTPException(404, f"No price history for {symbol} in the selected period.") from exc
+    except Exception as exc:
+        raise HTTPException(503, f"Yahoo Finance could not supply {symbol} prices. Try again later.") from exc
+    bars = []
+    if not frame.empty:
+        for index, values in frame[["Open", "Close", "High", "Low"]].iterrows():
+            bar = tuple(map(float, values))
+            if index.date() < end and all(isfinite(v) and v > 0 for v in bar):
+                bars.append((index.date().isoformat(), bar))
+    if not bars:
+        raise HTTPException(404, f"No price history for {symbol} in the selected period.")
+    return Series(bars)
+
+
+def research_risk(ticker, prices, day):
+    quote_day, _ = prices.last(day)
+    risk = asdict(price_risk(prices, day))
+    risk.pop("defensive")
+    return dict(symbol=ticker, quote_day=quote_day, **risk)
+
+
+def external_research(symbol, through, cfg):
+    prices = research_prices(symbol, through)
+    day = prices.days[-1]
+    benchmark = cfg["benchmark"]
+    risks = [research_risk(symbol, prices, day)]
+    warning = ""
+    if benchmark != symbol:
+        try:
+            reference = research_prices(benchmark, date.fromisoformat(day))
+            risks.append(research_risk(benchmark, reference, day))
+        except HTTPException as exc:
+            warning = exc.detail
+    trend, _, halftrend, reversal = trend_factors(prices, None, day, cfg)
+    rating = dict.fromkeys(cfg["weights"])
+    rating.update(symbol=symbol, trend=trend, halftrend_signal=halftrend, halftrend_on=reversal,
+                  total=None, status="Historical non-price factors unavailable")
+    return dict(as_of=day, dataset="Yahoo Finance adjusted daily prices", name=symbol, rating=rating,
+                signal="UNRATED", weights=cfg["weights"], risks=risks, price_only=True, warning=warning)
+
+
 @contextmanager
 def model_errors():
     try:
@@ -83,6 +135,27 @@ def longterm_router(access_check, service=None):
                         backtest_end=date.today().isoformat(),
                         default_start=market.days[max(0, len(market.days)-252)], can_run=allowed,
                         weights=cfg["weights"], ratings=ratings)
+
+    @router.get("/research")
+    def research(symbol: str, as_of: date | None = None):
+        with model_errors():
+            market, cfg = model_inputs()
+            symbol = symbol.strip().upper()
+            if not re.fullmatch(r"[A-Z0-9][A-Z0-9.^=\-]{0,31}", symbol):
+                raise HTTPException(400, "Enter a valid stock ticker, including its exchange suffix when needed.")
+            if as_of and as_of > date.today():
+                raise HTTPException(400, "Choose today or an earlier research date.")
+            company = market.universe.get(symbol)
+            if (company is None or (as_of and not market.days[0] <= as_of.isoformat() <= market.days[-1])
+                    or not company.active(as_of.isoformat() if as_of else market.days[-1])):
+                return external_research(symbol, as_of or date.today(), cfg)
+            day = market.session_on_or_before(as_of.isoformat() if as_of else None)
+            if not company.active(day):
+                return external_research(symbol, as_of or date.today(), cfg)
+            rating, = rank(market, cfg, day, symbols=[symbol])
+            risks = [research_risk(ticker, market.prices[ticker], day) for ticker in (symbol, cfg["benchmark"])]
+            return dict(as_of=day, dataset=market.meta["name"], name=company.name,
+                        rating=rating.row(), signal=rating.signal(cfg), weights=cfg["weights"], risks=risks)
 
     @router.get("/portfolio")
     def portfolio():

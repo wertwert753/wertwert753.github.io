@@ -58,11 +58,21 @@ def technical(prices, benchmark, day):
     ma200 = fmean(b[1] for b in bars[n-200:n])
     six = last / bars[n-127][1] - 1
     year = last / bars[n-253][1] - 1
-    base = benchmark.on(prices.days[n-253])[1]
-    relative = (1 + year) / (benchmark.on(day)[1] / base) - 1
     trend = fmean((scale(last / ma200 - 1, -.20, .20), scale(ma50 / ma200 - 1, -.12, .12),
                    scale(six, -.25, .25), scale(year, -.40, .40)))
-    return trend, scale(relative, -.25, .25)
+    base = benchmark.last(prices.days[n-253])[1] if benchmark else None
+    end = benchmark.last(day)[1] if benchmark else None
+    relative = (1 + year) / (end[1] / base[1]) - 1 if base and end else None
+    return trend, scale(relative, -.25, .25) if relative is not None else None
+
+
+def trend_factors(prices, benchmark, day, cfg):
+    trend, strength = technical(prices, benchmark, day)
+    halftrend, reversal_day = latest_halftrend(prices, day)
+    if trend is not None and halftrend is not None:
+        share = cfg.get("halftrend_share_of_trend", 0.0)
+        trend = (1 - share) * trend + share * (100 if halftrend == "BUY" else 0)
+    return trend, strength, halftrend, reversal_day
 
 
 def fundamental(v):
@@ -150,17 +160,14 @@ class Rating:
         return result
 
 
-def rank(market, cfg, day):
+def rank(market, cfg, day, *, symbols=None):
     result = []
     bench = market.prices[cfg["benchmark"]]
-    for symbol, company in market.universe.items():
+    for symbol in market.universe if symbols is None else symbols:
+        company = market.universe[symbol]
         if not company.active(day):
             continue
-        trend, strength = technical(market.prices[symbol], bench, day)
-        halftrend, reversal_day = latest_halftrend(market.prices[symbol], day)
-        if trend is not None and halftrend is not None:
-            share = cfg.get("halftrend_share_of_trend", 0.0)
-            trend = (1 - share) * trend + share * (100 if halftrend == "BUY" else 0)
+        trend, strength, halftrend, reversal_day = trend_factors(market.prices[symbol], bench, day, cfg)
         fund, fday = snapshot(market.fund, symbol, day, cfg["report_max_days"])
         macro, mday = snapshot(market.macro, company.country, day, cfg["macro_max_days"])
         if macro is None:

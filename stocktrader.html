@@ -367,6 +367,7 @@ tr:last-child td { border-bottom: 0; }
         </button>
         <button id="nav-daily" aria-controls="daily" onclick="showTab('daily')">Daily Trader</button>
         <button id="nav-longterm" aria-controls="longterm" onclick="showTab('longterm')">Long-Term</button>
+        <button id="nav-research" aria-controls="research" onclick="showTab('research')">Research</button>
     </nav>
 
     <form method="post" action="/logout"><button class="btn btn-secondary">Sign out</button></form>
@@ -541,6 +542,17 @@ tr:last-child td { border-bottom: 0; }
             </section>
         </section>
     </div>
+</section>
+
+<section id="research" class="content hidden" aria-labelledby="research-title">
+    <div class="heading"><h1 id="research-title">Research</h1></div>
+    <form id="lt-research-form" class="panel toolbar">
+        <div class="field"><label for="lt-research-symbol">Stock symbol</label><input id="lt-research-symbol" placeholder="Enter a ticker" list="lt-research-options" autocomplete="off" required><datalist id="lt-research-options"></datalist></div>
+        <div class="field"><label for="lt-research-date">As of</label><input id="lt-research-date" type="date"></div>
+        <button class="btn btn-primary">Preview score</button>
+    </form>
+    <p id="lt-research-note" class="caption" role="status"></p>
+    <div id="lt-research-results"></div>
 </section>
 
 <section id="news" class="content hidden">
@@ -724,7 +736,7 @@ async function call(url, body) {
 function showTab(name) {
     dismissPositionMenu();
     activeTab = name;
-    for (const tab of ["dash", "longterm", "news", "daily"]) {
+    for (const tab of ["dash", "longterm", "research", "news", "daily"]) {
         const selected = tab === name;
         $(tab).classList.toggle("hidden", !selected);
         const button = $("nav-" + tab);
@@ -732,8 +744,9 @@ function showTab(name) {
         if (selected) button.setAttribute("aria-current", "page");
         else button.removeAttribute("aria-current");
     }
-    $("status").hidden = name === "longterm" || name === "daily";
+    $("status").hidden = ["longterm", "research", "daily"].includes(name);
     if (name === "daily") openDaily();
+    if (name === "research" && !longTermData) loadLongTerm();
     if (name === "longterm") {
         if (!longTermData) loadLongTerm();
         else if (longTermPage === "paper") loadLongTermAccount();
@@ -946,6 +959,8 @@ async function loadLongTerm(asOf) {
         $("lt-source").textContent = d.dataset.name + " · Data through " + d.last;
         $("lt-nav-live").hidden = !d.can_run;
         $("lt-symbol-options").replaceChildren(new Option(d.bond_symbol, d.bond_symbol), ...d.ratings.map(r => new Option(r.symbol, r.symbol)));
+        $("lt-research-options").replaceChildren(...d.ratings.map(r => new Option(r.name, r.symbol)));
+        $("lt-research-date").max = d.backtest_end;
         for (const id of ["lt-as-of", "lt-paper-start", "lt-through", "lt-start", "lt-end"]) {
             const input = $(id);
             if (d.historical_backtest && ["lt-start", "lt-end"].includes(id)) {
@@ -1084,6 +1099,43 @@ async function runLongTermBacktest() {
         button.disabled = false;
     }
 }
+
+$("lt-research-form").addEventListener("submit", async event => {
+    event.preventDefault();
+    const button = event.currentTarget.querySelector("button");
+    const note = $("lt-research-note");
+    const results = $("lt-research-results");
+    const query = new URLSearchParams({symbol: $("lt-research-symbol").value.trim()});
+    if ($("lt-research-date").value) query.set("as_of", $("lt-research-date").value);
+    button.disabled = true;
+    results.replaceChildren();
+    note.textContent = "Calculating score and risk estimates.";
+    try {
+        const d = await call("/api/longterm/research?" + query);
+        const r = d.rating;
+        note.textContent = (d.name === r.symbol ? r.symbol : d.name + " (" + r.symbol + ")") + " · " + d.as_of + " · " + d.dataset;
+        if (d.warning) note.textContent += " · " + d.warning;
+        const factors = Object.entries(d.weights).map(([factor, weight]) => ({
+            Factor: factor, Score: ltNumber(r[factor]), Weight: ltPercent(weight)
+        }));
+        const riskRows = d.risks.map(risk => ({
+            Symbol: risk.symbol, "Last close": risk.quote_day || "Unavailable",
+            "GARCH volatility (annualized)": ltPercent(risk.annualized_volatility),
+            "Stress probability (next session)": ltPercent(risk.next_stress_probability),
+            "Bootstrap downside (20 sessions)": ltPercent(risk.downside_20d)
+        }));
+        results.innerHTML = '<div class="metrics">' + (d.price_only
+                ? metric("Trend score / 100", ltNumber(r.trend), r.trend == null ? "Requires 253 closing prices" : "Price history only")
+                : metric("Long-term score / 100", ltNumber(r.total), r.status))
+            + metric("Model signal", d.signal, d.price_only ? r.status : "") + '</div>' + table("Factor scores", factors)
+            + table("Stock and benchmark risk", riskRows)
+            + '<p class="caption">Volatility and regime estimates use fixed parameters. Downside is the estimated 5th-percentile loss from 512 paths built from five-session blocks. It requires 252 returns.</p>';
+    } catch (error) {
+        note.textContent = error.message;
+    } finally {
+        button.disabled = false;
+    }
+});
 
 $("lt-rank-form").addEventListener("submit", event => {
     event.preventDefault();

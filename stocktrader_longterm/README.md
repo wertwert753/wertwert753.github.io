@@ -48,6 +48,8 @@ The benchmark can also trigger a defensive rotation before a 20% drawdown. After
 
 The backtest records all three forecasts as decimals in `equity.csv`. The downside estimate uses the fifth percentile of 512 simulated returns, each built from four five-session blocks sampled from the trailing year. The GARCH coefficients, two-state Gaussian regime parameters, and trading thresholds are fixed modeling assumptions.
 
+In the dashboard, open **Research** beside **Long-Term** and enter a stock ticker. For symbols outside the configured universe, Research requests Yahoo Finance daily prices and displays the available trend score and risk estimates. The full five-factor score requires dated non-price inputs. Exchange-qualified tickers use Yahoo Finance notation. Select a date to see its five-factor score, weights, and signal at the most recent session on or before that date. The risk table applies the same forecast parameters to the stock and the benchmark and shows the last quote date for each. Missing required factors produce an unrated stock, and each risk estimate appears when its price history is sufficient. The benchmark forecasts drive portfolio defense. Stock forecasts provide context for the score.
+
 Supply SGOV bars in `prices.csv`. The bundled ETF quotes are fictional and the simulator does not credit cash distributions. A missing ETF quote postpones the purchase. Audit the transitions in `decisions.csv` and `trades.csv`; the summary includes the number of defensive ETF fills.
 
 Each pillar has a 0–100 scale. The composite is the sum of score × configured weight. Live decisions use full precision. Displayed scores are rounded.

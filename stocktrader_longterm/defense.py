@@ -69,10 +69,14 @@ def _history(series):
     return states
 
 
-def benchmark_risk(market, cfg, day):
-    series = market.prices[cfg["benchmark"]]
+def price_risk(series, day):
+    """Return the forecast at the last observed close through day."""
     n = series.count(day)
     return _history(series)[n-1] if n else BenchmarkRisk()
+
+
+def benchmark_risk(market, cfg, day):
+    return price_risk(market.prices[cfg["benchmark"]], day)
 
 
 def is_defensive(market, cfg, day):
