@@ -8,7 +8,7 @@ import os
 from pathlib import Path
 import sqlite3
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, Field
 import requests
 import yfinance as yf
@@ -16,7 +16,7 @@ from yfinance.exceptions import YFTickerMissingError
 import longterm_live
 from tastytrade_client_orders import TastytradeAPIError
 
-from stocktrader_longterm.data import HISTORY, Market, ROOT, Series, default_backtest_data, settings
+from stocktrader_longterm.data import HISTORY, Market, ROOT, Series, default_backtest_data, enroll_stock, settings
 from stocktrader_longterm.model import rank, trend_factors
 from stocktrader_longterm.defense import BOND, BOND_WEIGHT, is_defensive, price_risk
 from stocktrader_longterm.runner import inspect_account, paper, replay
@@ -134,10 +134,12 @@ def longterm_router(access_check, service=None):
                                              and default_backtest_data() == HISTORY),
                         backtest_end=date.today().isoformat(),
                         default_start=market.days[max(0, len(market.days)-252)], can_run=allowed,
-                        weights=cfg["weights"], ratings=ratings)
+                        weights=cfg["weights"], ratings=ratings,
+                        researched_symbols=sorted(market.research_members.keys() & market.universe.keys()))
 
     @router.get("/research")
-    def research(symbol: str, as_of: date | None = None):
+    @router.post("/research", dependencies=[Depends(require_access)])
+    def research(request: Request, symbol: str, as_of: date | None = None):
         with model_errors():
             market, cfg = model_inputs()
             symbol = symbol.strip().upper()
@@ -146,16 +148,26 @@ def longterm_router(access_check, service=None):
             if as_of and as_of > date.today():
                 raise HTTPException(400, "Choose today or an earlier research date.")
             company = market.universe.get(symbol)
-            if (company is None or (as_of and not market.days[0] <= as_of.isoformat() <= market.days[-1])
-                    or not company.active(as_of.isoformat() if as_of else market.days[-1])):
-                return external_research(symbol, as_of or date.today(), cfg)
-            day = market.session_on_or_before(as_of.isoformat() if as_of else None)
-            if not company.active(day):
-                return external_research(symbol, as_of or date.today(), cfg)
-            rating, = rank(market, cfg, day, symbols=[symbol])
-            risks = [research_risk(ticker, market.prices[ticker], day) for ticker in (symbol, cfg["benchmark"])]
-            return dict(as_of=day, dataset=market.meta["name"], name=company.name,
-                        rating=rating.row(), signal=rating.signal(cfg), weights=cfg["weights"], risks=risks)
+            requested = as_of.isoformat() if as_of else market.days[-1]
+            covered = market.days[0] <= requested <= market.days[-1]
+            day = market.session_on_or_before(requested) if covered else None
+            if company and day and company.active(day) and market.prices[symbol].days:
+                rating, = rank(market, cfg, day, symbols=[symbol])
+                risks = [research_risk(ticker, market.prices[ticker], day) for ticker in (symbol, cfg["benchmark"])]
+                result = dict(as_of=day, dataset=market.meta["name"], name=company.name,
+                              rating=rating.row(), signal=rating.signal(cfg), weights=cfg["weights"], risks=risks)
+            else:
+                result = external_research(symbol, as_of or date.today(), cfg)
+            if request.method == "POST":
+                result["universe_added"] = False
+                if symbol in {cfg["benchmark"], cfg["comparison"], BOND}:
+                    result["membership"] = "Reserved for benchmark or defensive allocation."
+                elif company is None and enroll_stock(symbol, date.today().isoformat()):
+                    result["universe_added"] = True
+                    result["membership"] = "Added to the long-term trading universe."
+                else:
+                    result["membership"] = "Already in the long-term trading universe."
+            return result
 
     @router.get("/portfolio")
     def portfolio():

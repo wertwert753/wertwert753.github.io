@@ -4,6 +4,9 @@ from __future__ import annotations
 import csv
 import json
 import math
+import os
+import sqlite3
+from contextlib import closing
 import yfinance as yf
 from bisect import bisect_right
 from collections import defaultdict
@@ -128,6 +131,20 @@ def unique(seen, key, name):
     seen.add(key)
 
 
+def research_universe_path():
+    account = Path(os.getenv("STOCKTRADER_LONGTERM_ACCOUNT", ROOT / "output" / "paper.sqlite3"))
+    return account.with_name(account.name + ".universe.sqlite3")
+
+
+def enroll_stock(symbol, day):
+    path = research_universe_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with closing(sqlite3.connect(path)) as db, db:
+        db.execute("CREATE TABLE IF NOT EXISTS research_members(symbol TEXT PRIMARY KEY, active_from TEXT NOT NULL)")
+        added = db.execute("INSERT OR IGNORE INTO research_members VALUES (?, ?)", (symbol, day))
+        return added.rowcount == 1
+
+
 class Market:
     def __init__(self, folder, cfg):
         folder = Path(folder)
@@ -153,6 +170,16 @@ class Market:
         refs = {cfg["benchmark"], cfg["comparison"]}
         if refs.intersection(self.universe):
             raise ValueError("keep benchmark symbols outside the investable universe")
+        configured = set(self.universe)
+        self.research_members = {}
+        path = research_universe_path()
+        if path.is_file():
+            with closing(sqlite3.connect(path)) as db:
+                if db.execute("SELECT 1 FROM sqlite_master WHERE name='research_members'").fetchone():
+                    self.research_members = dict(db.execute("SELECT symbol,active_from FROM research_members"))
+            for symbol, start in self.research_members.items():
+                if symbol not in refs and symbol != BOND:
+                    self.universe.setdefault(symbol, Company(symbol, "Unknown", "GLOBAL", start, ""))
         symbols = refs | set(self.universe)
         if BOND in symbols:
             raise ValueError(f"{BOND} is reserved for the defensive bond allocation")
@@ -171,8 +198,11 @@ class Market:
                     raise ValueError(f"invalid daily high/low for {s} {d}")
                 bar += (high, low)
             prices[s].append((d, bar))
-        if symbols - prices.keys():
-            raise ValueError(f"missing price series: {sorted(symbols - prices.keys())}")
+        missing = (configured | refs) - prices.keys()
+        if missing:
+            raise ValueError(f"missing price series: {sorted(missing)}")
+        for symbol in symbols - prices.keys():
+            prices[symbol] = []
         self.prices = {s: Series(p) for s, p in prices.items()}
         self.days = self.prices[cfg["benchmark"]].days
         day_set = set(self.days)
