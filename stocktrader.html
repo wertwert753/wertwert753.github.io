@@ -378,6 +378,10 @@ tr:last-child td { border-bottom: 0; }
 
 <aside class="sidebar">
 
+    <div class="field">
+        <label for="dashboard-view">Dashboard view</label>
+        <select id="dashboard-view"><option selected>Production</option><option>Sandbox</option></select>
+    </div>
     <h3>Trading configuration</h3>
 
     <div id="controls"></div>
@@ -631,7 +635,7 @@ const metric = (name, value, sub="") =>
 
 let periodOptions = {};
 const definitions = [
-    ["environment","Environment","select",["Production","Sandbox"],"Production"],
+    ["environment","Trading mode","select",["Production","Sandbox"],"Production"],
     ["interval","Candlestick interval","select",["1s","5s","15s","1m","5m","15m","30m","60m"],"5m"],
     ["period","Candle lookback","select",["5m","15m","7d"],"7d"],
     ["amplitude","HalfTrend amplitude","number",1,10,2],
@@ -1177,7 +1181,6 @@ async function setVirtualEquity() {
 
     try {
         const result = await call("/api/controls", {
-            settings: settings(),
             action: "set_virtual_equity",
             virtual_equity: amount
         });
@@ -1472,9 +1475,11 @@ function drawStock(symbol) {
 }
 
 function render(d) {
+    if (d.environment !== $("dashboard-view").value) return;
     if (closeTarget && (d.environment !== closeTarget.environment || d.account_number !== closeTarget.account ||
         !(d.positions || []).some(p => p.symbol === closeTarget.symbol))) dismissPositionMenu();
     state = d;
+    if (d.trading_environment && !saving) $("cfg-environment").value = d.trading_environment;
 
 
     $("status").textContent =
@@ -1500,7 +1505,7 @@ function render(d) {
     if (d.last_error)
         html += `<div class="notice error">${esc(d.last_error)}</div>`;
 
-    const canClose = (d.environment === "Sandbox" || d.connected);
+    const canClose = !d.view_only && (d.environment === "Sandbox" || d.connected);
     const closeButton = 
         `<button type="button" class="btn btn-secondary" onclick="closePositions()"
             ${canClose && d.positions?.length ? "" : "disabled"}>Close All Positions</button>`;
@@ -1514,7 +1519,7 @@ function render(d) {
                     <div class="subtitle">Virtual portfolio performance</div>
                 </div>
                 <button class="btn btn-secondary"
-                    onclick="setVirtualEquity()">Adjust capital</button>
+                    ${d.view_only ? "disabled" : ""} onclick="setVirtualEquity()">Adjust capital</button>
             </div>
             <div class="metrics">
                 ${metric("Daily profit",money(s.daily_profit),
@@ -1540,18 +1545,18 @@ function render(d) {
             <div class="heading">
                 <div>
                     <h1>Production account</h1>
-                    <div class="subtitle">${d.longterm_allocation_pct != null ? "Intraday funds · Long-term allocation " + esc(d.longterm_allocation_pct) + "%" : "Live portfolio monitoring"}</div>
+                    <div class="subtitle">${d.longterm_allocation_pct != null ? "Intraday funds · Long-term allocation " + esc(d.longterm_allocation_pct) + "%" : (d.view_only ? "Broker account balances and holdings" : "Live portfolio monitoring")}</div>
                 </div>
             </div>
             <div class="metrics">
                 ${metric("Net liquidation value",
-                         money(d.net_liquidation_value))}
-                ${metric("Available cash",money(d.cash))}
+                         d.net_liquidation_value == null ? "—" : money(d.net_liquidation_value))}
+                ${metric("Available cash",d.cash == null ? "—" : money(d.cash))}
                 ${metric("Open positions",(d.positions || []).length)}
                 ${metric("Automation",
                          d.automation ? "RUNNING" : "OFF")}
                 ${metric("Profit since app start",
-                         money(d.profit_since_start),
+                         d.profit_since_start == null ? "—" : money(d.profit_since_start),
                          d.account_number || "")}
             </div>
         `;
@@ -1584,19 +1589,23 @@ function render(d) {
     drawStock(selector.value);
 }
 
-async function refresh() {
-    if (refreshing || document.hidden || activeTab !== "dash") return;
+let viewRevision = 0;
+function dashboardState() {
+    return call("/api/state?view=" + encodeURIComponent($("dashboard-view").value));
+}
+
+async function refresh(force = false) {
+    if ((!force && refreshing) || document.hidden || activeTab !== "dash") return;
 
     refreshing = true;
-    const previous = state;
-
+    const revision = ++viewRevision;
     try {
-        const data = await call("/api/state");
-        if (state === previous) render(data);
+        const data = await dashboardState();
+        if (revision === viewRevision) render(data);
     } catch(e) {
         $("status").textContent = "Refresh failed · " + e.message;
     } finally {
-        refreshing = false;
+        if (revision === viewRevision) refreshing = false;
     }
 }
 
@@ -1619,34 +1628,6 @@ async function loadSymbols() {
         el.replaceChildren(fragment);
     } catch(e) {
         $("news-result").textContent = e.message;
-    }
-}
-
-async function loadSelectedEnvironment() {
-    const selected = $("cfg-environment").value;
-
-    $("status").textContent =
-        "Loading " + selected + " environment...";
-
-    try {
-        const result = await call("/api/controls", {
-            settings: settings(),
-            action:"refresh"
-        });
-        if (!result.snapshot)
-            throw Error("Environment snapshot missing.");
-        render(result.snapshot);
-        // Keep the selected environment displayed.
-        $("cfg-environment").value = selected;
-    } catch(e) {
-        $("status").textContent =
-            "Environment refresh failed · " + e.message;
-
-        $("news-result").insertAdjacentHTML("beforeend",
-            `<div class="notice warning">
-                Environment refresh failed:
-                ${esc(e.message)}
-            </div>`);
     }
 }
 
@@ -1705,7 +1686,7 @@ async function runSentiment() {
 }
 
 
-async function saveSettings() {
+async function saveSettings(changeMode = false) {
     if (saving) return;
 
     saving = true;
@@ -1714,44 +1695,9 @@ async function saveSettings() {
         const cfg = settings();
         persistSettings();
 
-        const environmentChanged =
-            state && cfg.environment !== state.environment;
-
-        if (environmentChanged) {
-            $("status").textContent =
-                "Switching to " + cfg.environment + "...";
-
-            const result = await call("/api/controls", {
-                settings: cfg,
-                action: "refresh"
-            });
-
-            if (!result.snapshot) {
-                throw Error("Environment refresh returned no snapshot.");
-            }
-
-            // Rebuild dashboard using the new environment snapshot.
-            render(result.snapshot);
-
-            // Ensure selector matches the selected environment.
-            $("cfg-environment").value = cfg.environment;
-
-            $("status").textContent =
-                cfg.environment + " dashboard refreshed · " +
-                (result.snapshot.refreshed_at || "");
-
-            return;
-        }
-
-        // Normal settings update when environment hasn't changed.
-        const result = await call("/api/settings", {
-            settings: cfg
-        });
-
-        if (result.snapshot) {
-            render(result.snapshot);
-        }
-
+        if (!changeMode) delete cfg.environment;
+        await call("/api/settings", {settings: cfg});
+        await refresh(true);
     } catch(e) {
         $("status").textContent =
             "Settings update failed · " + e.message;
@@ -1791,6 +1737,16 @@ function restoreSettings() {
 
 async function init() {
     buildControls();
+    $("cfg-environment").disabled = true;
+    $("cfg-environment").selectedIndex = -1;
+    $("dashboard-view").addEventListener("change", () => {
+        dismissPositionMenu();
+        $("portfolio-summary").textContent = "Loading " + $("dashboard-view").value + " account.";
+        $("dashboard-activity").replaceChildren();
+        $("stock-section").hidden = true;
+        $("equity-section").hidden = true;
+        refresh(true);
+    });
     $("chart-symbol").addEventListener("change", event => {
         preferredChartSymbol = event.target.value;
         drawStock(preferredChartSymbol);
@@ -1808,7 +1764,7 @@ async function init() {
     $("controls").addEventListener("change", e => {
     if (e.target.id === "cfg-environment") {
         clearTimeout(settingsTimer);
-        saveSettings();
+        saveSettings(true);
     } else {
         scheduleSave(200);
     }
@@ -1836,14 +1792,15 @@ async function init() {
 
     // Apply the saved watchlist before starting any optional news analysis.
     try {
-        const current = await call("/api/state");
+        const current = await dashboardState();
         periodOptions = current.period_options;
         syncPeriods();
         restoreSettings();
         if (Array.isArray(current.watchlist)) {
             $("manual-symbols").value = (current.watchlist || []).join(", ");
         }
-        $("cfg-environment").value = current.environment;
+        $("cfg-environment").disabled = false;
+        $("cfg-environment").value = current.trading_environment;
         render(current);
         await loadSymbols();
         runSentiment();

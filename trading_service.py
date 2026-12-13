@@ -629,6 +629,36 @@ class TradingService:
             row=db.execute("SELECT nlv FROM baseline WHERE account_key=?",(account,)).fetchone()
             return float(row[0]) if row else float(nlv)
 
+    def dashboard_view(self, environment):
+        with self.lock:
+            current = self.snapshot
+            mode = self.settings["environment"]
+            if environment == mode and current["environment"] == mode:
+                return dict(current, trading_environment=mode, last_error=self.last_error)
+            view = {k: current[k] for k in ("signals", "bars", "market_data", "watchlist",
+                                            "interval", "period") if k in current}
+            view.update(environment=environment, trading_environment=mode, view_only=True,
+                        connected=False, automation=False, positions=[], events=[], equity=[])
+            client, account = self.longterm_client, self.longterm_account
+            cfg = dict(self.settings)
+        if environment == "Sandbox":
+            view.update(positions=self._sim_positions(cfg), simulator=self._simulator_summary(cfg))
+        elif client and account:
+            try:
+                balances = payload(client.get_balances(account))
+                positions = client.get_positions(account)
+                view.update(account_number=account, connected=True,
+                            cash=number(balances, "cash-balance", default=None),
+                            net_liquidation_value=number(balances, "net-liquidating-value", default=None),
+                            positions=[dict(symbol=p.get("symbol"), quantity=p.get("quantity"),
+                                            direction=p.get("quantity-direction"), average_price=p.get("average-open-price"),
+                                            mark=p.get("mark")) for p in positions])
+            except Exception as exc:
+                view["last_error"] = f"Production account data unavailable: {exc}"
+        else:
+            view["last_error"] = getattr(self, "longterm_connection_error", "")
+        return view
+
     def _simulator_key(self):
         with sqlite3.connect(self.db_path) as db:
             row = db.execute("SELECT account_key FROM sandbox_sim_trades WHERE account_key LIKE 'Sandbox:%' ORDER BY id DESC LIMIT 1").fetchone()

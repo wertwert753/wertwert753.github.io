@@ -60,7 +60,7 @@ The dashboard displays connection status, symbols still awaiting trades, and pro
 
 Sandbox runs a local virtual portfolio with configurable starting equity and allocation. Finnhub trade prices provide simulated fills and marks. The ledger persists across restarts. A reversal closes the opposing position. The simulator also supports manual closeout and a pre-close window beginning at 12:45 p.m. Pacific on weekdays.
 
-Automation starts with the server. Intraday starts in Sandbox by default. Set `STOCKTRADER_ENVIRONMENT=Production` for live intraday startup. Production modules automatically connect with the configured tastytrade credentials. Daily Trader uses its saved dollar reserve, and a positive reserve enables live entries. Long-Term connects automatically and submits reviewed orders from its configured allocation.
+The dashboard opens on the Production account view. The Dashboard view selector only changes the account being displayed. The Trading mode selector controls automation. Automation starts with the server. Intraday starts in Sandbox by default. Set `STOCKTRADER_ENVIRONMENT=Production` for live intraday startup. Production modules automatically connect with the configured tastytrade credentials. Daily Trader uses its saved dollar reserve, and a positive reserve enables live entries. Long-Term connects automatically and submits reviewed orders from its configured allocation.
 
 StockTrader measures Production equity from broker balances and logs confirmed position changes from fills or reconciled holdings. Sandbox and Production position events appear in `stocktrader-positions.log` beside the database. To watch the log in PowerShell, run `Get-Content .\stocktrader-positions.log -Tail 20 -Wait`.
 

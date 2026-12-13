@@ -168,8 +168,10 @@ def daily_production_control(request: DailyControl):
 
 
 @app.get("/api/state")
-def get_state(request: Request):
-    return {**service.snapshot, "last_error": service.last_error, "period_options": service.settings["periods"],
+def get_state(request: Request, view: str | None = None):
+    if view is not None and view not in {"Production", "Sandbox"}:
+        raise HTTPException(400, "Unknown dashboard view.")
+    return {**service.dashboard_view(view or service.settings["environment"]), "period_options": service.settings["periods"],
             "access_mode": "authenticated"}
 
 
