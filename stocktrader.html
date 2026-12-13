@@ -550,7 +550,7 @@ tr:last-child td { border-bottom: 0; }
     <form id="lt-research-form" class="panel toolbar">
         <div class="field"><label for="lt-research-symbol">Stock symbol</label><input id="lt-research-symbol" placeholder="Enter a ticker" list="lt-research-options" autocomplete="off" required><datalist id="lt-research-options"></datalist></div>
         <div class="field"><label for="lt-research-date">As of</label><input id="lt-research-date" type="date"></div>
-        <button class="btn btn-primary">Research and add to universe</button>
+        <button class="btn btn-primary">Research</button>
     </form>
     <p id="lt-research-note" class="caption" role="status"></p>
     <div id="lt-research-results"></div>
@@ -631,7 +631,7 @@ const metric = (name, value, sub="") =>
 
 let periodOptions = {};
 const definitions = [
-    ["environment","Environment","select",["Sandbox","Production"],"Production"],
+    ["environment","Environment","select",["Production","Sandbox"],"Production"],
     ["interval","Candlestick interval","select",["1s","5s","15s","1m","5m","15m","30m","60m"],"5m"],
     ["period","Candle lookback","select",["5m","15m","7d"],"7d"],
     ["amplitude","HalfTrend amplitude","number",1,10,2],
@@ -1775,7 +1775,7 @@ function restoreSettings() {
         Object.keys(saved).forEach(k => {
             const el = $("cfg-" + k);
 
-            if (el && k !== "period") el.value = saved[k];
+            if (el && k !== "period" && k !== "environment") el.value = saved[k];
 
             if (k === "symbols")
                 $("manual-symbols").value =

@@ -61,6 +61,7 @@ class TastytradeClient:
             f"{self.base_url}/oauth/token", json=payload,
             headers={"User-Agent": self.user_agent, "Content-Type": "application/json"},
             timeout=self.timeout,
+            verify=False
         )
         if not response.ok:
             raise TastytradeAPIError(f"OAuth token refresh failed ({response.status_code}): {response.text[:500]}")
@@ -82,7 +83,7 @@ class TastytradeClient:
         if json_body is not None:
             headers["Content-Type"] = "application/json"
         response = requests.request(method, self.base_url + path, headers=headers,
-                                    params=params, json=json_body, timeout=self.timeout)
+                                    params=params, json=json_body, timeout=self.timeout, verify=False)
         # Retry once only after 401; the request was rejected as unauthenticated.
         if response.status_code == 401 and retry_auth:
             self._access_token = None

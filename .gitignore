@@ -4,4 +4,5 @@ dist/
 build/
 __pycache__/
 stocktrader-positions.log
+trading_dashboard.broker-lock.sqlite3-journal
 trading_dashboard.broker-lock.sqlite3
