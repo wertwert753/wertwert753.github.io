@@ -18,7 +18,8 @@ from tastytrade_client_orders import TastytradeAPIError
 
 from stocktrader_longterm.data import HISTORY, Market, ROOT, Series, default_backtest_data, enroll_stock, settings
 from stocktrader_longterm.model import rank, trend_factors
-from stocktrader_longterm.defense import BOND, BOND_WEIGHT, is_defensive, price_risk
+from stocktrader_longterm.external_factors import external_factor_inputs
+from stocktrader_longterm.defense import BOND, BOND_WEIGHT, forecast_paths, is_defensive, price_risk
 from stocktrader_longterm.runner import inspect_account, paper, replay
 
 
@@ -89,18 +90,29 @@ def external_research(symbol, through, cfg):
     benchmark = cfg["benchmark"]
     risks = [research_risk(symbol, prices, day)]
     warning = ""
+    reference = prices if symbol == benchmark else None
     if benchmark != symbol:
         try:
             reference = research_prices(benchmark, date.fromisoformat(day))
             risks.append(research_risk(benchmark, reference, day))
         except HTTPException as exc:
             warning = exc.detail
-    trend, _, halftrend, reversal = trend_factors(prices, None, day, cfg)
-    rating = dict.fromkeys(cfg["weights"])
-    rating.update(symbol=symbol, trend=trend, halftrend_signal=halftrend, halftrend_on=reversal,
-                  total=None, status="Historical non-price factors unavailable")
-    return dict(as_of=day, dataset="Yahoo Finance adjusted daily prices", name=symbol, rating=rating,
-                signal="UNRATED", weights=cfg["weights"], risks=risks, price_only=True, warning=warning)
+    trend, leadership, halftrend, reversal = trend_factors(prices, reference, day, cfg)
+    rating, sources = external_factor_inputs(symbol, day, cfg)
+    rating.update(trend=trend, leadership=leadership)
+    sources["trend"] = f"Price trend and configured HalfTrend weight · {day}"
+    sources["leadership"] = f"One-year relative price performance versus {benchmark} · {day}"
+    missing = [name for name, weight in cfg["weights"].items() if weight and rating[name] is None]
+    total = None if missing else sum((rating[name] or 0) * weight for name, weight in cfg["weights"].items())
+    status = "Missing " + ", ".join(missing) if missing else "Weighted external factor estimate"
+    rating.update(symbol=symbol, halftrend_signal=halftrend, halftrend_on=reversal, total=total, status=status)
+    signal = "UNRATED"
+    if total is not None:
+        signal = next((label for key, label in (("strong_buy_score", "STRONG_BUY"), ("entry_score", "BUY"),
+                      ("hold_score", "HOLD"), ("exit_score", "REDUCE")) if total >= cfg[key]), "SELL")
+    return dict(as_of=day, dataset="Yahoo Finance external factor estimates", name=symbol, rating=rating,
+                signal=signal, weights=cfg["weights"], risks=risks, factor_sources=sources, warning=warning,
+                forecast=forecast_paths(prices, day))
 
 
 @contextmanager
@@ -155,7 +167,8 @@ def longterm_router(access_check, service=None):
                 rating, = rank(market, cfg, day, symbols=[symbol])
                 risks = [research_risk(ticker, market.prices[ticker], day) for ticker in (symbol, cfg["benchmark"])]
                 result = dict(as_of=day, dataset=market.meta["name"], name=company.name,
-                              rating=rating.row(), signal=rating.signal(cfg), weights=cfg["weights"], risks=risks)
+                              rating=rating.row(), signal=rating.signal(cfg), weights=cfg["weights"], risks=risks,
+                              forecast=forecast_paths(market.prices[symbol], day))
             else:
                 result = external_research(symbol, as_of or date.today(), cfg)
             if request.method == "POST":

@@ -62,6 +62,14 @@ class LongTermTabTests(unittest.TestCase):
         self.assertEqual(data["rating"]["total"], ranked["total"])
         self.assertEqual(data["signal"], ranked["signal"])
         self.assertEqual(data["as_of"], "2024-05-03")
+        forecast = data["forecast"]
+        self.assertEqual(forecast["origin"], data["as_of"])
+        self.assertEqual(forecast["sessions"], list(range(1, 21)))
+        self.assertAlmostEqual(forecast["volatility"][0], data["risks"][0]["annualized_volatility"])
+        self.assertAlmostEqual(forecast["stress"][0], data["risks"][0]["next_stress_probability"])
+        price = forecast["price"]
+        self.assertTrue(all(lo <= mid <= hi for lo, mid, hi in zip(price["low"], price["median"], price["high"])))
+        self.assertAlmostEqual(max(0, 1 - price["low"][-1] / price["close"]), data["risks"][0]["downside_20d"])
         self.assertEqual([r["symbol"] for r in data["risks"]], ["NVDA", "ACWI"])
         for risk in data["risks"]:
             self.assertEqual(risk["quote_day"], data["as_of"])
@@ -71,6 +79,8 @@ class LongTermTabTests(unittest.TestCase):
         params["as_of"] = rankings["first"]
         early = self.client.get("/api/longterm/research", params=params).json()
         self.assertIsNone(early["rating"]["total"])
+        self.assertIsNone(early["forecast"]["price"])
+        self.assertIsNone(early["forecast"]["stress"])
         self.assertIsNone(early["risks"][0]["downside_20d"])
         self.assertFalse(self.account.exists())
 
@@ -81,12 +91,23 @@ class LongTermTabTests(unittest.TestCase):
         close = [50 + i * .1 for i in range(len(days))]
         frame = pd.DataFrame({k: close for k in ("Open", "Close", "High", "Low")}, index=days)
         ticker.return_value.history.return_value = frame
+        ticker.return_value.get_earnings_dates.return_value = pd.DataFrame(
+            {"Reported EPS": [1, 1.2, 99], "EPS Estimate": [1, 1.2, 1]},
+            index=pd.to_datetime(["2014-02-10", "2015-02-10", "2015-02-23"]))
+        ticker.return_value.get_news.return_value = [
+            {"content": {"title": "Company raises guidance", "pubDate": "2015-02-18T14:00:00Z"}},
+            {"content": {"title": "Company cuts guidance", "pubDate": "2015-02-23T14:00:00Z"}}]
         params = {"symbol": " shop.to ", "as_of": "2015-02-22"}
         response = self.client.post("/api/longterm/research", params=params)
         response.raise_for_status()
         data = response.json()
         self.assertEqual(data["as_of"], "2015-02-20")
-        self.assertTrue(data["price_only"])
+        for name in data["weights"]:
+            self.assertTrue(0 <= data["rating"][name] <= 100)
+            self.assertIn(name, data["factor_sources"])
+        self.assertIn("2015-02-10", data["factor_sources"]["fundamentals"])
+        self.assertIn("1 unique headlines", data["factor_sources"]["news"])
+        self.assertEqual(len(data["forecast"]["price"]["median"]), 20)
         self.assertTrue(data["universe_added"])
         again = self.client.post("/api/longterm/research", params=params)
         self.assertFalse(again.json()["universe_added"])
@@ -95,7 +116,13 @@ class LongTermTabTests(unittest.TestCase):
         self.assertTrue(market.universe["SHOP.TO"].active(date.today().isoformat()))
         self.assertFalse(market.universe["SHOP.TO"].active("2015-02-22"))
         self.assertIsNotNone(data["rating"]["trend"])
-        self.assertIsNone(data["rating"]["total"])
+        self.assertAlmostEqual(data["rating"]["total"], sum(
+            data["rating"][name] * w for name, w in data["weights"].items()))
+        ticker.return_value.get_news.side_effect = RuntimeError("feed unavailable")
+        partial = self.client.get("/api/longterm/research", params=params).json()
+        self.assertIsNone(partial["rating"]["news"])
+        self.assertIsNone(partial["rating"]["total"])
+        self.assertIsNotNone(partial["rating"]["fundamentals"])
         self.assertEqual([r["symbol"] for r in data["risks"]], ["SHOP.TO", "ACWI"])
         self.assertIsNotNone(data["risks"][0]["downside_20d"])
         ticker.return_value.history.return_value = frame.iloc[:0]

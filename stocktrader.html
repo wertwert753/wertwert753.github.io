@@ -558,6 +558,13 @@ tr:last-child td { border-bottom: 0; }
     </form>
     <p id="lt-research-note" class="caption" role="status"></p>
     <div id="lt-research-results"></div>
+    <section id="research-forecasts" class="panel" hidden aria-labelledby="research-forecast-title">
+        <h2 id="research-forecast-title"></h2>
+        <p id="forecast-note" class="caption" role="status"></p>
+        <div id="forecast-price" class="chart" aria-label="Forecast price distribution"></div>
+        <div id="forecast-volatility" class="chart" aria-label="Forecast annualized volatility"></div>
+        <div id="forecast-stress" class="chart" aria-label="Forecast stress probability"></div>
+    </section>
 </section>
 
 <section id="news" class="content hidden">
@@ -752,6 +759,12 @@ function showTab(name) {
     $("status").hidden = ["longterm", "research", "daily"].includes(name);
     if (name === "daily") openDaily();
     if (name === "research" && !longTermData) loadLongTerm();
+    if (name === "research" && window.Plotly) {
+        for (const plot of $("research-forecasts").querySelectorAll(".chart")) {
+            if (plot.data && !plot.hidden && !$("research-forecasts").hidden)
+                requestAnimationFrame(() => Plotly.Plots.resize(plot));
+        }
+    }
     if (name === "longterm") {
         if (!longTermData) loadLongTerm();
         else if (longTermPage === "paper") loadLongTermAccount();
@@ -1108,6 +1121,45 @@ async function runLongTermBacktest() {
     }
 }
 
+async function drawResearchForecasts(symbol, f) {
+    const section = $("research-forecasts");
+    section.hidden = false;
+    $("research-forecast-title").textContent = symbol + " · 20-session forecast";
+    const note = $("forecast-note");
+    for (const el of section.querySelectorAll(".chart")) el.hidden = true;
+    if (!f.volatility || !window.Plotly) {
+        note.textContent = !f.volatility ? "Forecasts require at least two closing prices." : "Chart library unavailable.";
+        return;
+    }
+    note.textContent = "From the close on " + f.origin + ". " + (f.price
+        ? "The shaded range covers the 5th to 95th percentile of simulated prices at each session."
+        : "The price range requires 253 closing prices.");
+    function plot(id, title, traces, yaxis) {
+        const el = $(id);
+        el.hidden = false;
+        return Plotly.react(el, traces, {title, xaxis: {title: "Trading sessions ahead", dtick: 5},
+            yaxis, hovermode: "x unified", margin: {t: 50, b: 55, l: 65, r: 25},
+            showlegend: traces.length > 1, legend: {orientation: "h"}}, {responsive: true, displaylogo: false});
+    }
+    function line(name, x, y, color) {
+        return {name, x, y, mode: "lines", line: {color}};
+    }
+    const plots = [];
+    if (f.price) {
+        const x = [0, ...f.sessions];
+        const path = (label, values, color) => line(label, x, [f.price.close, ...values], color);
+        plots.push(plot("forecast-price", "Simulated closing price", [
+            path("5th percentile", f.price.low, "#7897bc"),
+            {...path("95th percentile", f.price.high, "#7897bc"), fill: "tonexty", fillcolor: "rgba(75,130,195,.18)"},
+            path("Median", f.price.median, "#245ca4")], {title: "Price in quote currency"}));
+    }
+    plots.push(plot("forecast-volatility", "GARCH annualized volatility",
+        [line("Volatility", f.sessions, f.volatility, "#775da6")], {tickformat: ".1%"}));
+    plots.push(plot("forecast-stress", "Probability of a stressed regime",
+        [line("Stress probability", f.sessions, f.stress, "#af582d")], {tickformat: ".0%", range: [0, 1]}));
+    await Promise.all(plots);
+}
+
 $("lt-research-form").addEventListener("submit", async event => {
     event.preventDefault();
     const button = event.currentTarget.querySelector("button");
@@ -1117,6 +1169,7 @@ $("lt-research-form").addEventListener("submit", async event => {
     if ($("lt-research-date").value) query.set("as_of", $("lt-research-date").value);
     button.disabled = true;
     results.replaceChildren();
+    $("research-forecasts").hidden = true;
     note.textContent = "Calculating score and risk estimates.";
     try {
         const d = await call("/api/longterm/research?" + query, {});
@@ -1128,7 +1181,8 @@ $("lt-research-form").addEventListener("submit", async event => {
             loadLongTerm(longTermData.as_of);
         }
         const factors = Object.entries(d.weights).map(([factor, weight]) => ({
-            Factor: factor, Score: ltNumber(r[factor]), Weight: ltPercent(weight)
+            Factor: factor, Score: r[factor] == null ? "Unavailable" : ltNumber(r[factor]), Weight: ltPercent(weight),
+            ...(d.factor_sources ? {"Input used": d.factor_sources[factor]} : {})
         }));
         const riskRows = d.risks.map(risk => ({
             Symbol: risk.symbol, "Last close": risk.quote_day || "Unavailable",
@@ -1136,12 +1190,12 @@ $("lt-research-form").addEventListener("submit", async event => {
             "Stress probability (next session)": ltPercent(risk.next_stress_probability),
             "Bootstrap downside (20 sessions)": ltPercent(risk.downside_20d)
         }));
-        results.innerHTML = '<div class="metrics">' + (d.price_only
-                ? metric("Trend score / 100", ltNumber(r.trend), r.trend == null ? "Requires 253 closing prices" : "Price history only")
-                : metric("Long-term score / 100", ltNumber(r.total), r.status))
-            + metric("Model signal", d.signal, d.price_only ? r.status : "") + '</div>' + table("Factor scores", factors)
+        results.innerHTML = '<div class="metrics">' + metric(d.factor_sources ? "External research score / 100" :
+            "Long-term score / 100", ltNumber(r.total), r.status)
+            + metric(d.factor_sources ? "Research signal" : "Model signal", d.signal) + '</div>' + table("Factor scores", factors)
             + table("Stock and benchmark risk", riskRows)
             + '<p class="caption">Volatility and regime estimates use fixed parameters. Downside is the estimated 5th-percentile loss from 512 paths built from five-session blocks. It requires 252 returns.</p>';
+        await drawResearchForecasts(r.symbol, d.forecast);
     } catch (error) {
         note.textContent = error.message;
     } finally {
