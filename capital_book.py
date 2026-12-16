@@ -88,11 +88,12 @@ class CapitalBook:
             return db.execute("SELECT 1 FROM strategy_intent WHERE account=? AND strategy IN ('manual_close','intraday') AND settled=0 LIMIT 1",
                               (account,)).fetchone() is not None
 
-    def record(self, account, strategy, order, qty, notional):
+    def record(self, account, strategy, order, qty, notional, reference_price=None):
         entry = order.get("trigger-order", order)
         leg = entry["legs"][0]
         with closing(sqlite3.connect(self.path)) as db, db:
-            fees = max(0., notional - qty*float(entry["price"])) if strategy in {"longterm","daily"} and "price" in entry else 0.
+            reference = entry.get("price", reference_price)
+            fees = max(0., notional - float(entry.get("value", qty*float(reference)))) if strategy in {"longterm","daily"} and reference else 0.
             db.execute("""INSERT INTO strategy_intent(external,account,strategy,symbol,action,qty,notional,created,fees)
                           VALUES (?,?,?,?,?,?,?,?,?)""",
                        (entry["external-identifier"], account, strategy, leg["symbol"], leg["action"], qty,
@@ -107,7 +108,7 @@ class CapitalBook:
 
     def send(self, client, account, strategy, order, qty, reserve, **options):
         entry = order.get("trigger-order", order)
-        self.record(account, strategy, order, qty, reserve)
+        self.record(account, strategy, order, qty, reserve, options.get("risk_reference_price"))
         try:
             result = client.submit_order(account, order, **options)
         except OrderRejected:
@@ -180,7 +181,7 @@ class CapitalBook:
                     stops.setdefault(r["symbol"], []).append(o)
                 fills = leg.get("fills", [])
                 filled = sum(amount(f["quantity"]) for f in fills)
-                if status == "filled" and r["strategy"] == "longterm" and not r["external"].endswith("-stop"):
+                if status == "filled" and r["strategy"] == "longterm" and not fills and o.get("order-type") == "Limit" and not r["external"].endswith("-stop"):
                     filled = r["qty"]
                 filled = max(filled, r["filled"])
                 if status == "filled" and not filled:
@@ -209,7 +210,7 @@ class CapitalBook:
                     continue
                 if not owned.get(s):
                     opened[s] = r["created"][:10]
-                owned[s] = owned.get(s, 0.) + r["filled"] * (1 if r["action"] == "Buy to Open" else -1)
+                owned[s] = round(owned.get(s, 0.) + r["filled"] * (1 if r["action"] == "Buy to Open" else -1), 10)
             daily_rows = [dict(r) for r in db.execute("SELECT * FROM strategy_intent WHERE account=? AND strategy='daily' ORDER BY rowid",(account,))]
             config = db.execute("SELECT * FROM daily_live_config WHERE account=?", (account,)).fetchone()
             budget = config["budget"] if config else 0.
@@ -217,7 +218,7 @@ class CapitalBook:
             daily_owned = {}
             for r in daily_rows:
                 sign = 1 if r["action"] in {"Buy to Open","Buy to Close"} else -1
-                daily_owned[r["symbol"]] = daily_owned.get(r["symbol"],0.) + sign*r["filled"]
+                daily_owned[r["symbol"]] = round(daily_owned.get(r["symbol"],0.) + sign*r["filled"], 10)
                 daily_cash -= sign*r["fill_value"] + (r["fees"] if r["filled"] else 0.)
             daily_owned = {s:q for s,q in daily_owned.items() if q}
             for r, status in terminal:

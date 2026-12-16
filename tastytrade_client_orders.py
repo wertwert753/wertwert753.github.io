@@ -9,7 +9,7 @@ from __future__ import annotations
 import time
 import uuid
 import math
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal, InvalidOperation, ROUND_DOWN
 import re
 from datetime import datetime, timedelta
 import requests
@@ -26,12 +26,21 @@ class OrderRejected(TastytradeAPIError):
     """The broker explicitly refused the submission."""
 
 
+class ClosingOnly(OrderRejected):
+    """The broker permits only closing orders for this instrument."""
+
+
 EQUITY_ACTIONS = {"Buy to Open", "Sell to Close", "Buy to Close"}
+
+
+def allocation_quantity(budget, price):
+    shares = max(0., budget) / price
+    return math.floor(shares) if shares >= 1 else shares
 
 
 class TastytradeClient:
     def __init__(self, client_secret, refresh_token, client_id="", base_url=SANDBOX_URL,
-                 user_agent="StockTrader/1.0", timeout=20):
+                 user_agent="StockTrader/1.0", timeout=30):
         if not client_secret or not refresh_token:
             raise ValueError("client_secret and refresh_token are required")
         if base_url not in (SANDBOX_URL, PRODUCTION_URL):
@@ -61,7 +70,7 @@ class TastytradeClient:
             f"{self.base_url}/oauth/token", json=payload,
             headers={"User-Agent": self.user_agent, "Content-Type": "application/json"},
             timeout=self.timeout,
-            verify=False
+            verify=True
         )
         if not response.ok:
             raise TastytradeAPIError(f"OAuth token refresh failed ({response.status_code}): {response.text[:500]}")
@@ -73,6 +82,17 @@ class TastytradeClient:
         self._expires_at = time.time() + max(30, int(data.get("expires_in", 900)) - 45)
 
     def _request(self, method, path, *, params=None, json_body=None, retry_auth=True):
+        try:
+            return self._send(method, path, params=params, json_body=json_body, retry_auth=retry_auth)
+        except requests.exceptions.SSLError:
+            raise
+        except (requests.ConnectionError, requests.Timeout):
+            if method != "GET":
+                raise
+        time.sleep(0.5)
+        return self._send(method, path, params=params, json_body=json_body, retry_auth=retry_auth)
+
+    def _send(self, method, path, *, params=None, json_body=None, retry_auth=True):
         if not self._access_token or time.time() >= self._expires_at:
             self._refresh_access_token()
         headers = {
@@ -83,14 +103,21 @@ class TastytradeClient:
         if json_body is not None:
             headers["Content-Type"] = "application/json"
         response = requests.request(method, self.base_url + path, headers=headers,
-                                    params=params, json=json_body, timeout=self.timeout, verify=False)
+                                    params=params, json=json_body, timeout=self.timeout, verify=True)
         # Retry once only after 401; the request was rejected as unauthenticated.
         if response.status_code == 401 and retry_auth:
             self._access_token = None
             self._refresh_access_token()
-            return self._request(method, path, params=params, json_body=json_body, retry_auth=False)
+            return self._send(method, path, params=params, json_body=json_body, retry_auth=False)
         if not response.ok:
             error = TastytradeAPIError
+            if method == "POST" and path.endswith(("/orders/dry-run", "/complex-orders/dry-run")) and response.status_code == 422:
+                try:
+                    reasons = response.json()["error"]["errors"]
+                except (ValueError, TypeError, KeyError):
+                    reasons = []
+                if isinstance(reasons, list) and any(isinstance(r, dict) and r.get("code") == "closing_only" for r in reasons):
+                    raise ClosingOnly("The broker currently permits only closing trades for this symbol.")
             if method == "POST" and path.endswith(("/orders", "/complex-orders")) and response.status_code in (400,401,403,404,422):
                 error = OrderRejected
             raise error(f"{method} {path} failed ({response.status_code}): {response.text[:1000]}")
@@ -115,6 +142,9 @@ class TastytradeClient:
 
     def get_accounts(self):
         return self._items(self._request("GET", "/customers/me/accounts"))
+
+    def quote_stream(self):
+        return self._request("GET", "/api-quote-tokens")
 
     def get_balances(self, account_number):
         return self._request("GET", f"/accounts/{account_number}/balances")
@@ -169,19 +199,15 @@ class TastytradeClient:
             raise ValueError("Quantity must be positive and finite.")
         if not allow_fractional and not quantity.is_integer():
             raise ValueError("Quantity must be a positive whole number of shares.")
-        if allow_fractional and (action not in ("Buy to Open", "Sell to Close") or
-                                 round(quantity, 4) != quantity):
-            raise ValueError("Fractional quantities are limited to 4 decimals for long entries and exits.")
         if not math.isfinite(float(limit_price)) or float(limit_price) <= 0:
             raise ValueError("Limit price must be positive.")
         order_id = f"stocktrader-{int(time.time())}-{uuid.uuid4().hex[:12]}"
         # tastytrade uses Notional Market orders for fractional eligible equities.
-        # Use that order type for every eligible long entry/exit, even if the
-        # calculated amount happens to equal a whole-share quantity.
-        fractional_notional = allow_fractional
+        # Close by the filled share quantity to avoid leaving a dollar-valued remainder.
+        fractional_notional = allow_fractional and action == "Buy to Open"
         order = {
             "time-in-force": "Day",
-            "order-type": "Notional Market" if fractional_notional else "Limit",
+            "order-type": "Notional Market" if fractional_notional else "Market",
             "source": source,
             "external-identifier": order_id,
             "legs": [{
@@ -193,27 +219,28 @@ class TastytradeClient:
         if action in {"Sell to Close", "Buy to Close"}:
             order["advanced-instructions"] = {"strict-position-effect-validation": True}
         if fractional_notional:
-            order["value"] = f"{quantity * float(limit_price):.2f}"
+            value = Decimal(str(round(quantity * float(limit_price), 8))).quantize(Decimal("0.01"), rounding=ROUND_DOWN)
+            order["value"] = str(value)
+            if float(order["value"]) < 5:
+                raise ValueError("Fractional stock entries require at least $5.")
             order["value-effect"] = "Credit" if action == "Sell to Close" else "Debit"
         else:
-            order["price"] = f"{float(limit_price):.2f}"
-            order["price-effect"] = "Credit" if action == "Sell to Close" else "Debit"
-            order["legs"][0]["quantity"] = int(quantity)
+            order["legs"][0]["quantity"] = int(quantity) if quantity.is_integer() else quantity
         if stop_loss is not None:
             if source == "StockTrader/LongTerm":
-                raise ValueError("Long-term entries use a limit buy without a stop loss.")
+                raise ValueError("Long-term entries use a market buy without a stop loss.")
             if action != "Buy to Open" or fractional_notional:
-                raise ValueError("A protected entry requires a whole-share limit buy.")
+                raise ValueError("A broker-protected entry requires a whole-share market buy.")
             try:
                 distance = Decimal(str(stop_loss))
-                price = Decimal(order["price"])
+                price = Decimal(str(limit_price))
                 if not (distance.is_finite() and price.is_finite() and distance > 0):
                     raise ValueError("Entry price and stop distance must be positive and finite.")
                 trigger = (price - distance).quantize(Decimal("0.01"))
             except InvalidOperation as exc:
                 raise ValueError("Invalid stop price.") from exc
             if not 0 < trigger < price:
-                raise ValueError("Stop loss must produce a positive trigger below the entry limit.")
+                raise ValueError("Stop loss must produce a positive trigger below the reference price.")
             stop = {
                 "order-type": "Stop", "time-in-force": "GTC", "stop-trigger": f"{trigger:.2f}",
                 "external-identifier": order_id + "-stop", "source": {"StockTrader/Daily": "StockTrader/DailyStop",
@@ -247,25 +274,26 @@ class TastytradeClient:
     def _order_route(self, payload):
         if "type" not in payload:
             leg = self._validate_equity_leg(payload)
+            if payload.get("order-type") not in {"Market", "Notional Market"}:
+                raise ValueError("Only market orders can be submitted.")
             if self.is_production and leg["action"] == "Buy to Open":
-                qty = float(leg.get("quantity", 0))
-                if not (payload.get("source") == "StockTrader/LongTerm" and payload.get("order-type") == "Limit"
-                        and qty.is_integer() and qty > 0 and "value" not in payload):
+                if not (payload.get("source") == "StockTrader/LongTerm" or
+                        (payload.get("order-type") == "Notional Market" and "quantity" not in leg)):
                     raise ValueError("Intraday and Daily Trader live entries require an attached broker-held stop.")
             return "orders", payload
         if payload.get("type") != "OTO" or len(payload.get("orders", [])) != 1:
             raise ValueError("Only a single protective stop is supported.")
         entry, stop = payload["trigger-order"], payload["orders"][0]
         if entry.get("source") == "StockTrader/LongTerm":
-            raise ValueError("Long-term entries use a limit buy without a stop loss.")
+            raise ValueError("Long-term entries use a market buy without a stop loss.")
         buy, sell = self._validate_equity_leg(entry), self._validate_equity_leg(stop)
         qty = float(buy.get("quantity", 0))
-        if not (entry.get("order-type") == "Limit" and buy["action"] == "Buy to Open"
+        if not (entry.get("order-type") == "Market" and buy["action"] == "Buy to Open"
                 and stop.get("order-type") == "Stop" and sell["action"] == "Sell to Close"
                 and stop.get("advanced-instructions", {}).get("strict-position-effect-validation") is True
                 and sell["symbol"] == buy["symbol"] and qty.is_integer() and qty > 0
                 and float(sell.get("quantity", 0)) == qty
-                and 0 < float(stop["stop-trigger"]) < float(entry["price"])):
+                and math.isfinite(float(stop["stop-trigger"])) and 0 < float(stop["stop-trigger"])):
             raise ValueError("Invalid protected equity entry.")
         return "complex-orders", entry
 
@@ -328,8 +356,6 @@ class TastytradeClient:
             notional = quantity * price
         if not math.isfinite(notional) or (quantity is not None and quantity <= 0) or notional <= 0 or price <= 0:
             raise ValueError("Order payload has invalid quantity or risk reference price.")
-        if order_type == "Market" and leg.get("action") not in {"Sell to Close", "Buy to Close"}:
-            raise ValueError("Market orders are restricted to closing equity positions.")
         if notional > float(max_order_notional):
             raise ValueError(f"Order notional ${notional:,.2f} exceeds configured cap ${max_order_notional:,.2f}.")
         external_id = entry.get("external-identifier")

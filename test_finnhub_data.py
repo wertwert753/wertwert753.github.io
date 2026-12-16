@@ -12,12 +12,49 @@ from unittest.mock import Mock, patch
 import pandas as pd
 
 from article_sentiment import fetch_stock_articles
-from market_data import FinnhubError, FinnhubFeed
+from market_data import FinnhubError, FinnhubFeed, YahooFeed
 from observed_universe import save_observed_symbols
 from trading_service import TradingService
 
 
 class FeedTests(unittest.TestCase):
+    @patch("market_data.yf.download")
+    def test_yahoo_refreshes_order_price_at_minute_rollover(self, download):
+        feed = YahooFeed()
+        feed.configure(["AAA"], "5m", 7)
+        start = pd.Timestamp("2026-12-14 15:00", tz="UTC")
+        bars = pd.DataFrame({"Open": [10, 11], "High": [10, 11], "Low": [10, 11],
+                             "Close": [10, 11], "Volume": [5, 7]},
+                            index=pd.date_range(start, periods=2, freq="min"))
+        download.side_effect = [bars.iloc[:1], bars, bars]
+        for offset, expected in [(59, 10), (60, 11), (61, 11), (120, 0)]:
+            with patch("market_data.time.time", return_value=start.timestamp() + offset):
+                self.assertEqual(feed.order_price("AAA", "BUY")[0], expected)
+        self.assertEqual(download.call_count, 3)
+
+    @patch("market_data.yf.download")
+    def test_yahoo_switch_uses_completed_bars_and_fresh_marks_in_either_mode(self, download):
+        service = TradingService(self.path)
+        start = pd.Timestamp("2026-12-14 15:00", tz="UTC")
+        now = start.timestamp() + 70
+        bars = pd.DataFrame({"Open": [10, 11], "High": [11, 12], "Low": [9, 10],
+                             "Close": [10, 12], "Volume": [100, 200]},
+                            index=pd.date_range(start, periods=2, freq="min"))
+        download.return_value = pd.concat({"AAA": bars}, axis=1)
+        for environment in ("Sandbox", "Production"):
+            service.configure(dict(environment=environment, symbols=["AAA"], data_provider="yfinance", interval="5s"))
+            self.assertEqual(service.settings["interval"], "1m")
+            self.assertEqual(service.feed.frames(["AAA"], 60, 7, now)["AAA"].Close.tolist(), [10])
+            self.assertEqual(service.feed.status()["candle_provider"], "yfinance")
+            with patch("market_data.time.time", return_value=now):
+                self.assertEqual(service.feed.order_price("AAA", "BUY")[0], 12)
+            with patch("market_data.time.time", return_value=start.timestamp() + 119):
+                self.assertEqual(service.feed.order_price("AAA", "BUY")[0], 12)
+            with patch("market_data.time.time", return_value=start.timestamp() + 120):
+                self.assertEqual(service.feed.order_price("AAA", "BUY")[0], 0)
+        service.configure({"data_provider": "Finnhub", "interval": "5s"})
+        self.assertIsInstance(service.feed, FinnhubFeed)
+
     def setUp(self):
         directory = self.enterContext(tempfile.TemporaryDirectory())
         self.addCleanup(gc.collect)
@@ -80,6 +117,7 @@ class FeedTests(unittest.TestCase):
     def test_both_modes_use_same_candles_and_include_all_holdings(self):
         save_observed_symbols(self.path, ["AAA", "BBB"])
         service = TradingService(self.path)
+        service.configure({"data_provider": "Finnhub"})
         service.feed._store([("AAA", seconds, 60, 10, 12, 9, 11, 3) for seconds in (1, 5, 15)])
         with sqlite3.connect(self.path) as db:
             db.execute("INSERT INTO sandbox_sim_positions VALUES('Sandbox:simulator','SIM',1,10,10,'test',NULL)")
@@ -162,6 +200,7 @@ class FeedTests(unittest.TestCase):
 
     def test_short_lookbacks_select_complete_candles_in_both_modes(self):
         service = TradingService(self.path)
+        service.configure({"data_provider": "Finnhub"})
         end = pd.Timestamp("2026-11-28 17:00:00", tz="UTC")
         boundary = int(end.timestamp())
         service.feed._store(("AAA", seconds, stamp, 10, 10, 10, 10, 1)
@@ -191,7 +230,7 @@ class FeedTests(unittest.TestCase):
 
     def test_history_403_stops_downloads_but_charts_keep_collecting_in_both_modes(self):
         service = TradingService(self.path)
-        service.configure({"symbols": ["AAA", "BBB"], "interval": "1m"})
+        service.configure({"symbols": ["AAA", "BBB"], "interval": "1m", "data_provider": "Finnhub"})
         feed = service.feed
         start = int(pd.Timestamp.now(tz="UTC").timestamp()) // 60 * 60 - 120
         feed._store([("AAA", 60, start - 60, 9, 9, 9, 9, 1)])

@@ -1,4 +1,4 @@
-"""Local-host workflow for explicitly confirmed long-term equity limit orders."""
+"""Preview and submit long-term equity market orders."""
 import math
 import time
 import uuid
@@ -6,6 +6,7 @@ from datetime import datetime, time as clock, timedelta
 from zoneinfo import ZoneInfo
 
 from capital_book import SOURCE, amount
+from tastytrade_client_orders import allocation_quantity
 from stocktrader_longterm.engine import Account, allocation, months_held
 from stocktrader_longterm.model import rank
 from stocktrader_longterm.defense import BOND, BOND_WEIGHT, is_defensive
@@ -61,19 +62,19 @@ def candidate(service, market, cfg, symbol, view, now=None):
     bar = market.prices[symbol].on(last) if symbol in market.prices else None
     if not bar:
         raise ValueError("Missing closing quote for this symbol.")
-    # Explicit DAY limits use the latest completed close; the broker may leave them unfilled.
+    # The latest completed close is the reference for allocation and preview.
     price = round(amount(bar[1]), 2)
     if price <= 0:
-        raise ValueError("Invalid limit price.")
+        raise ValueError("Invalid reference price.")
     held = owned.get(symbol, 0)
-    target = math.floor(view["limit"]*targets.get(symbol, 0)/price)
+    target = allocation_quantity(view["limit"]*targets.get(symbol, 0), price)
     delta = target-held
     if delta > 0 and symbol == BOND:
         if any(s != BOND for s in owned) or any(r["strategy"] == "longterm" for r in view["pending"]):
             raise ValueError("Complete the long-term stock exits and reconcile working orders before buying SGOV.")
         unit = max(price, view["marks"].get(symbol,price))
         room = min(view["longterm_available"], BOND_WEIGHT*view["limit"]-held*unit)
-        delta = min(delta, math.floor(max(0.,room)/unit))
+        delta = min(delta, allocation_quantity(room, unit))
     elif delta > 0:
         if BOND in owned or any(r["strategy"] == "longterm" and r["symbol"] == BOND for r in view["pending"]):
             raise ValueError("Complete the long-term bond exit before buying stocks.")
@@ -90,18 +91,24 @@ def candidate(service, market, cfg, symbol, view, now=None):
         unit = max(price, view["marks"].get(symbol, price))
         room = min(view["longterm_available"], view["limit"]*cfg["max_sector"]-sector_value,
                    view["limit"]*cfg["max_stock"]-held*unit)
-        delta = min(delta, math.floor(max(0,room)/unit))
+        delta = min(delta, allocation_quantity(room, unit))
+    if delta >= 1:
+        delta = math.floor(delta)
     if not delta:
         raise ValueError("No model order fits this symbol's target and remaining allocation.")
     return dict(symbol=symbol, action="Buy to Open" if delta > 0 else "Sell to Close",
                 regime="Defensive" if defensive else "Equities",
-                quantity=int(abs(delta)), price=price, signal_date=last)
+                quantity=abs(delta), price=price, signal_date=last)
 
 
 def preflight(service, proposal, view):
     c, a = service.longterm_client, service.longterm_account
     p = proposal
-    order = c.build_equity_order(p["symbol"], p["action"], p["quantity"], p["price"], source=SOURCE)
+    fractional = not float(p["quantity"]).is_integer()
+    if fractional and not c.get_equity(p["symbol"])["data"].get("is-fractional-quantity-eligible"):
+        raise ValueError("This equity is ineligible for fractional orders.")
+    order = c.build_equity_order(p["symbol"], p["action"], p["quantity"], p["price"], source=SOURCE,
+                                 allow_fractional=fractional)
     if p["action"] == "Sell to Close" and view.get("stops", {}).get(p["symbol"]):
         requested = p["quantity"]
         choices = {0: []}
@@ -120,7 +127,7 @@ def preflight(service, proposal, view):
     if result.get("errors") or result.get("warnings"):
         raise ValueError("Tastytrade dry run blocked the order: " + str(result.get("errors") or result["warnings"]))
     fees = abs(amount((result.get("fee-calculation") or {}).get("total-fees")))
-    notional = p["quantity"]*p["price"]
+    notional = float(order.get("value", p["quantity"]*p["price"]))
     if p["action"] == "Buy to Open" and notional+fees > view["longterm_available"]:
         raise ValueError("The order including estimated fees exceeds available long-term funds.")
     return order, notional, fees
@@ -167,11 +174,11 @@ def submit(service, market, cfg, token):
         return {"external_id": order["stop-edits"][0][0]["external-identifier"], "status": "Close requested"}
     result = c.dry_run_order(account, order)["data"]
     actual_fees = abs(amount((result.get("fee-calculation") or {}).get("total-fees")))
-    notional = expected["quantity"]*expected["price"]
+    notional = float(order.get("value", expected["quantity"]*expected["price"]))
     if (result.get("errors") or result.get("warnings") or actual_fees > fees or
             (expected["action"]=="Buy to Open" and notional+actual_fees > view["longterm_available"])):
         raise ValueError("Tastytrade preflight or the current budget no longer matches this preview.")
     service.capital.send(c, account, "longterm", order, expected["quantity"], notional+actual_fees,
-                         confirm_live=True, max_order_notional=notional)
+                         confirm_live=True, max_order_notional=notional, risk_reference_price=expected["price"])
     return {"external_id":order.get("trigger-order", order)["external-identifier"], "status":"Submitted; awaiting broker reconciliation"}
 

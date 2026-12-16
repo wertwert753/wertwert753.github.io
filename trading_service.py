@@ -10,14 +10,15 @@ from zoneinfo import ZoneInfo
 
 import pandas as pd
 
-from market_data import FinnhubFeed, INTERVAL_SECONDS
+from market_data import FinnhubFeed, YahooFeed, INTERVAL_SECONDS
+from dxlink_feed import DXLinkFeed
 from capital_book import CapitalBook, symbols as order_symbols, body as order_body, amount
 from observed_universe import load_observed_symbols, save_observed_symbols
 from position_log import PositionLog, record_position
 from sentiment_store import load_sentiment_snapshot, sentiment_priority
 from strategy import crossover_signals, get_last_signal
-from market_data import most_active_penny_stocks, most_active_stocks
-from tastytrade_client_orders import PRODUCTION_URL, SANDBOX_URL, TastytradeAPIError, TastytradeClient
+from market_data import most_active_penny_stocks, most_active_stocks, watchlist
+from tastytrade_client_orders import ClosingOnly, PRODUCTION_URL, SANDBOX_URL, TastytradeAPIError, TastytradeClient, allocation_quantity
 
 PT, ET = ZoneInfo("America/Los_Angeles"), ZoneInfo("America/New_York")
 WATCHLIST_LIMIT = 50
@@ -105,9 +106,9 @@ class TradingService:
         self.last_error = ""
         self.market_prices = {}
         self.settings = {
-            "environment": "Sandbox", "interval": "5m", "period": "7d",
+            "environment": "Sandbox", "data_provider": "DXLink", "interval": "5m", "period": "7d",
             "amplitude": 2, "channel_deviation": 2.0, "initial_capital": 500.0,
-            "sim_allocation_pct": 10, "allocation_pct": 10,
+            "sim_allocation_pct": 5, "allocation_pct": 5,
             "max_portfolio_pct": 50, "max_order_notional": 100.0,
             "max_gap_pct": 0.5, "daily_loss_pct": 2.0, "stop_loss": .01,
             "symbols": [], "periods": {"1s": ["1m", "5m", "7d"], "5s": ["1m", "5m", "15m", "7d"],
@@ -121,8 +122,12 @@ class TradingService:
                          "automation": False}
         self.last_opening_scan_day = None
         self.init_db()
-        self.feed = FinnhubFeed(self.db_path)
-        markers = most_active_stocks
+        self.finnhub_feed = FinnhubFeed(self.db_path)
+        self.yahoo_feed = YahooFeed()
+        self.dxlink_feeds = {env: DXLinkFeed(self.db_path, env, self.broker_client)
+                             for env in ("Sandbox", "Production")}
+        self.feed = self.dxlink_feeds["Sandbox"]
+        markers = watchlist
         self.default_watchlist = self._load_watchlist(
             "default", load_observed_symbols(self.db_path) or markers)
         self.settings["symbols"] = self._load_watchlist("watchlist", self.default_watchlist)
@@ -181,6 +186,11 @@ class TradingService:
 
     def configure(self, values):
         with self.lock:
+            provider = values.get("data_provider", self.settings["data_provider"])
+            if provider not in {"DXLink", "Finnhub", "yfinance"}:
+                raise ValueError("Choose DXLink, Finnhub or yfinance.")
+            if provider == "yfinance" and values.get("interval", self.settings["interval"]) in {"1s", "5s", "15s"}:
+                values = dict(values, interval="1m")
             if "stop_loss" in values:
                 distance = float(values["stop_loss"])
                 if not math.isfinite(distance) or distance < 0.01:
@@ -204,6 +214,14 @@ class TradingService:
                 if symbols != self.settings["symbols"]:
                     self._save_symbols("watchlist", symbols)
                     self.settings["symbols"] = symbols
+            environment = values.get("environment", self.settings["environment"])
+            selected_feed = {"DXLink": self.dxlink_feeds[environment], "Finnhub": self.finnhub_feed,
+                             "yfinance": self.yahoo_feed}[provider]
+            if selected_feed is not self.feed or values.get("interval", self.settings["interval"]) != self.settings["interval"]:
+                self.market_prices = {}
+            if selected_feed is not self.feed:
+                self.feed.configure([], "1m", 0)
+                self.feed = selected_feed
             for key in self.settings.keys() - {"symbols", "periods"}:
                 if key in values:
                     self.settings[key] = values[key]
@@ -251,28 +269,32 @@ class TradingService:
         if environment == "Sandbox":
             with self.lock:
                 self.client, self.environment, self.account_number, self.accounts = None, "Sandbox", "", []
-                self.settings["environment"] = "Sandbox"
+                self.configure({"environment": "Sandbox"})
                 self.auto_enabled = False
             return {"account_number": "", "accounts": [], "mode": "local simulator"}
         client, account, accounts = self.broker_connection(environment)
         with self.lock:
             self.client, self.environment = client, environment
             self.account_number, self.accounts = account, accounts
-            self.settings["environment"] = environment
+            self.configure({"environment": environment})
             self.auto_enabled = False
         return {"account_number": account, "accounts": accounts}
 
     @staticmethod
-    def broker_connection(environment):
+    def broker_client(environment):
         production = environment == "Production"
         prefix = "TASTYTRADE_PROD_" if production else "TASTYTRADE_"
         secret, token = __import__("os").getenv(prefix + "CLIENT_SECRET", ""), __import__("os").getenv(prefix + "REFRESH_TOKEN", "")
         client_id = __import__("os").getenv(prefix + "CLIENT_ID", "")
         if not secret or not token:
             raise ValueError(f"Set {prefix}CLIENT_SECRET and {prefix}REFRESH_TOKEN before connecting.")
-        client = TastytradeClient(secret, token, client_id,
+        return TastytradeClient(secret, token, client_id,
                                   PRODUCTION_URL if production else SANDBOX_URL,
                                   user_agent="StockTrader/2.0")
+
+    @staticmethod
+    def broker_connection(environment):
+        client = TradingService.broker_client(environment)
         accounts = client.get_accounts()
         if not accounts:
             raise RuntimeError("No brokerage accounts were returned.")
@@ -372,8 +394,7 @@ class TradingService:
                     raise ValueError("Broker position size or direction is unavailable.")
                 side = "SELL" if direction == "Long" else "BUY"
                 action = "Sell to Close" if side == "SELL" else "Buy to Close"
-                mark, _ = self.feed.order_price(symbol, side)
-                mark = mark or number(position, "mark-price", "mark")
+                mark = self.market_prices.get(symbol) or number(position, "mark-price", "mark")
                 if mark <= 0:
                     raise ValueError("No reference price available.")
                 if quantity.is_integer():
@@ -465,9 +486,16 @@ class TradingService:
                               and order_body(o).get("source") != "StockTrader/LongTerm"]
             except Exception as exc:
                 self.last_error = f"Broker refresh failed: {exc}"
-                balance, positions, orders = {}, [], []
-                warnings.append(self.last_error)
+                with self.lock:
+                    previous = self.snapshot
+                    if previous.get("environment") != env or previous.get("account_number") != account:
+                        previous = {"environment": env, "account_number": account, "positions": []}
+                    self.snapshot = dict(previous, connected=False, automation=auto,
+                                         warnings=["Broker data unavailable. Displayed balances and positions may be stale."])
+                    return self.snapshot
             else:
+                if self.last_error.startswith("Broker refresh failed:"):
+                    self.last_error = ""
                 broker_ready = True
                 held = list(dict.fromkeys(str(p.get("underlying-symbol") or p.get("symbol")).upper()
                                           for p in positions if p.get("underlying-symbol") or p.get("symbol")))
@@ -483,7 +511,7 @@ class TradingService:
 
         symbols = self.update_subscriptions()
         if self.deferred_symbols:
-            warnings.append(f"The {WATCHLIST_LIMIT} Finnhub slots are full. Holdings have priority. "
+            warnings.append(f"The {WATCHLIST_LIMIT} market data slots are full. Holdings have priority. "
                             f"Outside the live feed: {', '.join(self.deferred_symbols)}.")
         now = pd.Timestamp(datetime.now(ET))
         seconds = INTERVAL_SECONDS[cfg["interval"]]
@@ -494,6 +522,7 @@ class TradingService:
         sentiment = load_sentiment_snapshot(self.db_path, max_age_hours=24)
         opening_scan = self.in_beginning_window(now) and self.last_opening_scan_day != now.date()
         frames = {}
+        latest_closes = {s: self.market_prices[s] for s in symbols if s in self.market_prices}
         for symbol, frame in ohlc.items():
             result = crossover_signals(frame, amplitude=int(cfg["amplitude"]),
                                        channel_deviation=float(cfg["channel_deviation"]))
@@ -512,6 +541,9 @@ class TradingService:
             if frame.empty:
                 continue
 
+            valid_closes = frame.Close.where((frame.Close > 0) & (frame.Close < math.inf)).dropna()
+            if not valid_closes.empty:
+                latest_closes[symbol] = float(valid_closes.iloc[-1])
             bars[symbol] = {"time": [str(x) for x in frame.index[-300:]],
                             "open": frame.Open.tail(300).astype(float).tolist(),
                             "high": frame.High.tail(300).astype(float).tolist(),
@@ -533,7 +565,7 @@ class TradingService:
             loc = last_loc if opening_scan and last_loc is not None else -1
             row = result.iloc[loc]
             side = "BUY" if bool(row.buy_signal) else ("SELL" if bool(row.sell_signal) else "HOLD")
-            close = float(frame.iloc[-1].Close)
+            close = float(frame.iloc[loc].Close)
             signal_time = str(result.index[loc])
             if side != "HOLD" and not is_current_entry_signal(signal_time, now):
                 side, signal_time = "HOLD", str(result.index[-1])
@@ -545,12 +577,11 @@ class TradingService:
 
             record = {"symbol": symbol, "signal": side, "signal_time": signal_time,
                       "close": close, "bar_age_seconds": round(age),
-                      "entry_data_ready": feed_status["connected"] and age <= max(30, 2 * seconds),
                       "sentiment": sentiment.get(symbol), "sentiment_priority": sentiment_priority(side, sentiment.get(symbol))[1],
                       "latest_signal":last_side, "latest_signal_time":last_signal_time}
             signals[symbol] = record
         rank_reversals(self.feed, signals, cfg, now)
-        self.market_prices = self.feed.prices(datetime.now(ET).timestamp())
+        self.market_prices = latest_closes
         positions_out = []
         if production:
             for item in positions:
@@ -804,7 +835,7 @@ class TradingService:
                     elif q == 0:
                         if side != "BUY":
                             continue
-                        if not row.get("entry_data_ready", True) or not is_current_entry_signal(stamp, now_et):
+                        if not is_current_entry_signal(stamp, now_et):
                             continue
                         held = db.execute(
                             """
@@ -1017,7 +1048,7 @@ class TradingService:
         # =========================================================
         # A contingent stop is not yet working, including during a partial entry fill.
         for symbol, quantity, _ in portfolio:
-            if quantity <= 0:
+            if quantity <= 0 or not float(quantity).is_integer():
                 continue
             covered = sum(number(leg, "remaining-quantity", "quantity")
                           for item in working_orders
@@ -1177,9 +1208,8 @@ class TradingService:
                 fractional_qty = not float(qty).is_integer()
 
                 try:
-                    mark, _ = self.feed.order_price(symbol, "SELL" if quantity > 0 else "BUY")
                     if mark <= 0:
-                        raise ValueError("Waiting for a fresh Finnhub close price.")
+                        raise ValueError("No candle close available.")
 
                     # ---------------------------------------------
                     # Fractional position
@@ -1209,7 +1239,7 @@ class TradingService:
                         order = client.build_equity_order(
                             symbol,
                             action,
-                            round(qty, 4),
+                            qty,
                             mark,
                             source="StockTrader/EOD",
                             allow_fractional=True
@@ -1308,11 +1338,41 @@ class TradingService:
             reverse=True
         )
 
+        stopped = set()
+        for position in positions:
+            symbol = position.get("symbol")
+            quantity = qty_by.get(symbol, 0)
+            mark = market_prices.get(symbol, 0)
+            basis = number(position, "average-open-price")
+            if (quantity <= 0 or basis <= 0 or mark <= 0 or
+                    mark > basis - float(cfg["stop_loss"]) or
+                    (symbol in cfg.get("reserved_symbols", ()) and symbol not in active)):
+                continue
+            stopped.add(symbol)
+            existing = [w for w in working_orders if symbol in w["symbols"]]
+            try:
+                if existing:
+                    if len(existing) == 1 and existing[0]["source"].lower() == "stocktrader/intradaystop":
+                        client.close_via_stop(account, existing[0]["order"], symbol, quantity)
+                    continue
+                order = client.build_equity_order(symbol, "Sell to Close", quantity, mark,
+                                                  source="StockTrader/IntradayClose",
+                                                  allow_fractional=not float(quantity).is_integer())
+                preview = payload(client.dry_run_order(account, order))
+                if preview.get("errors") or preview.get("warnings"):
+                    raise ValueError(f"Stop exit preflight blocked: {preview}")
+                self.capital.send(client, account, "manual_close", order, quantity, 0,
+                                  confirm_live=True, risk_reference_price=mark, max_order_notional=quantity*mark)
+            except Exception as exc:
+                warnings.append(f"{symbol} local stop exit: {exc}")
+
         available = cfg.get("intraday_available", min(cash, buying))
         sizing_equity = cfg.get("strategy_equity", nlv)
         for row in ordered:
 
             symbol = row["symbol"]
+            if symbol in stopped:
+                continue
             side = row["signal"]
             stamp = row.get("signal_time")
             if symbol in cfg.get("reserved_symbols", ()) and symbol not in active:
@@ -1384,9 +1444,8 @@ class TradingService:
                 or (q < 0 and last_side == "SELL")
             )
 
-            price, source = 0.0, ""
-            if symbol not in active and (contrarian_exit or (self.auto_enabled and not same_direction)):
-                price, source = self.feed.order_price(symbol, side)
+            price = market_prices.get(symbol, 0.0)
+            source = "latest completed candle close"
 
             action = None
             qty = 0
@@ -1416,7 +1475,7 @@ class TradingService:
                     status = "Close blocked"
 
                     details = (
-                        "No fresh Finnhub price for contrarian exit."
+                        "No candle close available for contrarian exit."
                     )
 
                 elif symbol in active:
@@ -1472,11 +1531,7 @@ class TradingService:
 
                     qty = abs(q)
 
-                    if fractional:
-
-                        qty = round(qty, 4)
-
-                    elif not float(qty).is_integer():
+                    if not fractional and not float(qty).is_integer():
 
                         status = "Close blocked"
 
@@ -1488,7 +1543,7 @@ class TradingService:
 
                         qty = 0
 
-                    else:
+                    elif not fractional:
 
                         qty = int(qty)
 
@@ -1513,6 +1568,10 @@ class TradingService:
                     "Existing position already matches signal direction."
                 )
 
+            elif side == "SELL":
+                status = "Skipped"
+                details = "Short entries are disabled."
+
             # =====================================================
             # 10. PRIORITY 3: NORMAL ENTRY RESTRICTIONS
             # =====================================================
@@ -1535,12 +1594,9 @@ class TradingService:
                         "Working broker order exists for symbol."
                     )
 
-                elif not row.get("entry_data_ready", True):
-                    status = "Blocked"
-                    details = "Waiting for a recent completed candle and live price feed."
                 elif any(mark <= 0 for _, _, mark in portfolio):
                     status = "Blocked"
-                    details = "Waiting for Finnhub prices to value existing exposure."
+                    details = "Waiting for market prices to value existing exposure."
 
                 elif dayloss:
 
@@ -1552,13 +1608,16 @@ class TradingService:
 
                 elif price <= 0:
                     status = "Blocked"
-                    details = "No fresh Finnhub price."
-                elif (number(row, "close") <= 0 or
-                      abs(price - row["close"]) / row["close"] * 100 > float(cfg["max_gap_pct"])):
+                    details = "No candle close available."
+                elif number(row, "close") <= 0:
                     status = "Blocked"
-                    details = "Finnhub order price is too far from the signal candle close."
+                    details = "Signal candle has no valid closing price."
+                elif (gap_pct := abs(price - row["close"]) / row["close"] * 100) > float(cfg["max_gap_pct"]):
+                    status = "Blocked"
+                    details = (f"Market price {price:g} versus signal candle close {row['close']:g}: "
+                               f"{gap_pct:.2f}% gap exceeds the {cfg['max_gap_pct']}% limit.")
 
-                elif side == "BUY":
+                else:
                     long_exposure = sum(
                         abs(pq) * pm
                         for _, pq, pm in portfolio
@@ -1578,12 +1637,18 @@ class TradingService:
                         )
                     )
 
-                    qty = math.floor(budget / price)
+                    qty = allocation_quantity(budget, price)
+                    if 0 < qty < 1:
+                        try:
+                            fractional = bool(payload(client.get_equity(symbol)).get("is-fractional-quantity-eligible"))
+                        except Exception as exc:
+                            warnings.append(f"{symbol}: fractional eligibility lookup failed: {exc}")
+                            continue
+                        if not fractional or budget < 5:
+                            qty = 0
+                            status, details = "Blocked", "Allocation cannot fund an eligible fractional entry."
 
                     action = "Buy to Open"
-                else:
-                    status = "Skipped"
-                    details = "Short entries are disabled."
 
             # =====================================================
             # 11. SUBMIT ORDER
@@ -1592,8 +1657,6 @@ class TradingService:
             if action and qty > 0:
 
                 try:
-
-                    limit = price
 
                     if (
                         contrarian_exit
@@ -1610,21 +1673,14 @@ class TradingService:
                             symbol,
                             action,
                             qty,
-                            round(limit, 2),
+                            price,
                             source=(
                                 "StockTrader/ContrarianExit"
                                 if contrarian_exit
                                 else "StockTrader/2.0"
                             ),
-                            stop_loss=None if contrarian_exit else cfg["stop_loss"],
-                            allow_fractional=(
-                                contrarian_exit and fractional
-                                and action in (
-                                    "Buy to Open",
-                                    "Sell to Close",
-                                    "Buy to Close"
-                                )
-                            )
+                            stop_loss=None if contrarian_exit or fractional else cfg["stop_loss"],
+                            allow_fractional=fractional
                         )
 
                     entry = order.get("trigger-order", order)
@@ -1669,7 +1725,7 @@ class TradingService:
 
                     track_entry = not contrarian_exit
                     if track_entry:
-                        maximum = (float(entry["value"]) if "value" in entry else qty * float(entry["price"]))
+                        maximum = float(entry["value"]) if "value" in entry else qty * price
                         fees = amount((dry.get("fee-calculation") or {}).get("total-fees"))
                         reserve = maximum + abs(fees)
                         if not math.isfinite(reserve) or reserve > available:
@@ -1702,6 +1758,9 @@ class TradingService:
                     if contrarian_exit:
                         qty_by[symbol] = 0.0
 
+                except ClosingOnly as exc:
+                    status = "Close blocked" if contrarian_exit else "Skipped"
+                    details = str(exc)
                 except Exception as exc:
 
                     status = "Order error / check broker"

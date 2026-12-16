@@ -14,6 +14,7 @@ from urllib.parse import urlencode
 import os
 import requests
 import pandas as pd
+import yfinance as yf
 import requests
 from websockets.asyncio.client import connect
 
@@ -33,56 +34,24 @@ LATENESS_MS = 1000
 MAX_TRADE_AGE = 30
 
 most_active_penny_stocks = [
-    "AIMD",
-    "SKYE",
-    "AIM",
-    "NXTT",
-    "BGLC",
-    "CIIT",
-    "NEXM",
-    "OBAI",
     "BTQ",
-    "GCTK",
-    "JAGU",
-    "DEFT",
-    "AIB",
-    "ARAI",
-    "STKE",
     "GEMI",
-    "YOOV",
     "TDIC",
-    "HXHX",
     "CAPR",
     "RAYA",
-    "NCPL",
-    "DOGZ",
-    "LVWR",
-    "NRSN",
     "SEAT",
     "AREC",
     "PMVP",
     "ALGS",
-    "SES",
-    "BTBT",
     "RXT",
-    "PYPD",
-    "OPEN",
     "ENVX",
     "SPRY",
     "DPRO",
     "RCAT",
-    "SIDU",
-    "XRX",
-    "BKKT",
     "POET",
     "ASPI",
-    "IVVD",
     "CCCC",
-    "DDD",
-    "ZENA",
-    "BNGO",
-    "CODX",
-    "CRMT"
+    "DDD"
 ]
 
 most_active_stocks = [
@@ -138,6 +107,61 @@ most_active_stocks = [
     "HIMS"
 ]
 
+watchlist = [
+    "BTQ",
+    "GEMI",
+    "TDIC",
+    "CAPR",
+    "RAYA",
+    "AREC",
+    "PMVP",
+    "ALGS",
+    "RXT",
+    "ENVX",
+    "SPRY",
+    "DPRO",
+    "RCAT",
+    "POET",
+    "ASPI",
+    "CCCC",
+    "DDD",
+    "LCID",
+    "BTDR",
+    "IBRX",
+    "SOUN",
+    "QS",
+    "WOOF",
+    "NXDR",
+    "SABR",
+    "GT",
+    "UAA",
+    "MBLY",
+    "FLO",
+    "BBAI",
+    "ACHR",
+    "JOBY",
+    "LIDR",
+    "STLA",
+    "LAES",
+    "ANNX",
+    "AMC",
+    "HCAI",
+    "NXL",
+    "CANG",
+    "AUUD",
+    "ATER",
+    "YSXT",
+    "ESYN",
+    "KOS",
+    "NUAI",
+    "LUMN",
+    "USAR",
+    "AUR",
+    "CLSK",
+    "MARA",
+    "GRAB"
+]
+
 class FinnhubError(RuntimeError):
     def __init__(self, message, status=None):
         super().__init__(message)
@@ -179,6 +203,86 @@ class Candle:
         self.high = max(self.high, price)
         self.low = min(self.low, price)
         self.volume += size
+
+
+class YahooFeed:
+    """Batch intraday OHLCV reads. Cached bars retain their exchange timestamps."""
+    def __init__(self):
+        self.symbols = ()
+        self.interval = 300
+        self.cache = {}
+        self.seen = set()
+        self.error = ""
+
+    def configure(self, symbols, interval, days):
+        self.symbols = tuple(symbols)
+        self.interval = INTERVAL_SECONDS[interval]
+
+    def _bars(self, symbols, seconds, days, now):
+        names = tuple(sorted(symbols))
+        if not names or seconds < 60:
+            return {}, ""
+        # A request from the previous bar cannot include this bar's price.
+        key = names, seconds, days, int(now // seconds)
+        clock = time.monotonic()
+        self.cache = {k: v for k, v in self.cache.items() if clock - v[0] < 20}
+        if key in self.cache:
+            return self.cache[key][1:]
+        result, error = {}, ""
+        try:
+            data = yf.download(list(names), start=pd.Timestamp(now - days * 86400, unit="s", tz="UTC"),
+                               end=pd.Timestamp(now, unit="s", tz="UTC"), interval=f"{seconds // 60}m",
+                               group_by="ticker", auto_adjust=False, ignore_tz=False,
+                               progress=False, threads=4, timeout=10)
+            for name in names:
+                if data.empty or (not isinstance(data.columns, pd.MultiIndex) and len(names) != 1):
+                    continue
+                if isinstance(data.columns, pd.MultiIndex) and name not in data.columns.levels[0]:
+                    continue
+                frame = data[name] if isinstance(data.columns, pd.MultiIndex) else data
+                frame = frame[COLUMNS].dropna().sort_index()
+                if not frame.empty and frame.index.tz is not None:
+                    result[name] = frame.tz_convert("UTC")
+            if not result:
+                error = "yfinance returned no intraday candles."
+        except Exception as exc:
+            error = f"yfinance data unavailable: {exc}"
+        self.cache[key] = clock, result, error
+        return result, error
+
+    def frames(self, symbols, seconds, days, now):
+        bars, error = self._bars(symbols, seconds, days, now)
+        if seconds == self.interval:
+            self.seen, self.error = set(bars), error
+        cutoff = pd.Timestamp(now - seconds, unit="s", tz="UTC")
+        return {s: frame.loc[:cutoff] for s, frame in bars.items() if frame.index[0] <= cutoff}
+
+    def prices(self, now):
+        bars, _ = self._bars(self.symbols, 60, 1, now)
+        as_of = time.time()
+        return {symbol: price for symbol, frame in bars.items()
+                if (price := self._minute_price(frame, as_of)[0]) > 0}
+
+    @staticmethod
+    def _minute_price(frame, now):
+        stamp = frame.index[-1]
+        price = float(frame.Close.iloc[-1])
+        if not 0 <= now - stamp.timestamp() < 60:
+            return 0, f"Latest yfinance minute bar starts at {stamp.isoformat()}."
+        if not math.isfinite(price) or price <= 0:
+            return 0, "The latest yfinance close is invalid."
+        return price, "yfinance minute close"
+
+    def order_price(self, symbol, side):
+        bars, error = self._bars(self.symbols, 60, 1, time.time())
+        if symbol not in bars:
+            return 0, error or f"yfinance returned no usable minute bars for {symbol}."
+        return self._minute_price(bars[symbol], time.time())
+
+    def status(self):
+        return dict(candle_provider="yfinance", connected=bool(self.seen), requested=len(self.symbols),
+                    seen=len(self.seen), waiting=sorted(set(self.symbols) - self.seen), error=self.error,
+                    history_error="", local_minute_history=False)
 
 
 class FinnhubFeed:
@@ -357,6 +461,9 @@ class FinnhubFeed:
     async def run(self):
         delay = 1
         while True:
+            if not self.symbols:
+                await asyncio.sleep(1)
+                continue
             key = os.environ.get("FINNHUB_API_KEY")
             try:
                 if not key:

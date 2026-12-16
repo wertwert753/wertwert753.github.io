@@ -7,6 +7,7 @@ import sqlite3
 
 from capital_book import amount, body
 from daily_simulator import EASTERN, session
+from tastytrade_client_orders import allocation_quantity
 
 
 class DailyProduction:
@@ -101,10 +102,12 @@ class DailyProduction:
                     self.error = f"{r['symbol']} cancellation: {exc}"
         # Always manage previously opened positions, even while new entries are paused.
         for symbol, qty in v["daily_owned"].items():
-            last_entry = max(r["created"] for r in v["daily_rows"] if r["symbol"]==symbol and r["action"].endswith("to Open") and r["filled"])
-            overnight = datetime.fromisoformat(last_entry).astimezone(EASTERN).date() < now.date()
-            if (now >= bounds[1]-timedelta(minutes=5) or overnight) and symbol not in v["pending_symbols"]:
-                if qty and qty == v["broker_held"].get(symbol) and float(qty).is_integer():
+            entry = next(r for r in reversed(v["daily_rows"]) if r["symbol"]==symbol and r["action"].endswith("to Open") and r["filled"])
+            overnight = datetime.fromisoformat(entry["created"]).astimezone(EASTERN).date() < now.date()
+            mark = v["marks"].get(symbol, 0)
+            stop_hit = qty > 0 and 0 < mark <= 0.9 * entry["fill_value"] / entry["filled"]
+            if (stop_hit or now >= bounds[1]-timedelta(minutes=5) or overnight) and symbol not in v["pending_symbols"]:
+                if qty and qty == v["broker_held"].get(symbol):
                     stops = v.get("stops", {}).get(symbol, [])
                     if stops:
                         try:
@@ -114,7 +117,8 @@ class DailyProduction:
                             self.error = f"{symbol} close: {exc}"
                         continue
                     action = "Sell to Close" if qty > 0 else "Buy to Close"
-                    order = self.client.build_equity_market_close(symbol,action,int(abs(qty)),source="StockTrader/Daily")
+                    order = self.client.build_equity_order(symbol,action,abs(qty),mark,source="StockTrader/Daily",
+                                                           allow_fractional=not float(qty).is_integer())
                     order["advanced-instructions"] = {"strict-position-effect-validation":True}
                     try:
                         self.submit(order,abs(qty),v["marks"][symbol],0)
@@ -148,10 +152,14 @@ class DailyProduction:
             if not math.isfinite(price) or price<=0:
                 continue
             budget = min(v["daily_available"],v["daily_budget"]/len(ranks))
-            qty = math.floor(budget/price)
+            qty = allocation_quantity(budget, price)
             if qty:
                 try:
-                    order = self.client.build_equity_order(s,"Buy to Open",qty,price,stop_loss=price / 10,source="StockTrader/Daily")
+                    fractional = qty < 1
+                    if fractional and (budget < 5 or not self.client.get_equity(s)["data"].get("is-fractional-quantity-eligible")):
+                        continue
+                    order = self.client.build_equity_order(s,"Buy to Open",qty,price,stop_loss=None if fractional else price / 10,
+                                                           source="StockTrader/Daily", allow_fractional=fractional)
                     self.submit(order,qty,price,budget)
                 except ValueError as exc:
                     self.error = f"{s}: {exc}"
@@ -162,7 +170,7 @@ class DailyProduction:
         preview = self.client.dry_run_order(self.account,order)["data"]
         if preview.get("errors") or preview.get("warnings"):
             raise ValueError(f"Daily broker preview blocked: {preview.get('errors') or preview.get('warnings')}")
-        cost = qty*price
+        cost = float(order.get("value", qty*price))
         fee = abs(amount((preview.get("fee-calculation") or {}).get("total-fees",0)))
         if budget and cost+fee > budget:
             raise ValueError("Order plus fees exceeds its daily allocation.")

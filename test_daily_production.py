@@ -34,7 +34,10 @@ class DailyProductionTests(unittest.TestCase):
     def test_cached_negative_score_cannot_open_short(self):
         self.check_trade(short=True)
 
-    def check_trade(self, short):
+    def test_daily_local_stop_uses_fill_price_while_paused(self):
+        self.check_trade(short=False, stop_exit=True)
+
+    def check_trade(self, short, stop_exit=False):
         path = Path(self.enterContext(TemporaryDirectory()))
         broker = Broker()
         broker.build_equity_market_close = TastytradeClient.build_equity_market_close
@@ -84,7 +87,14 @@ class DailyProductionTests(unittest.TestCase):
         self.assertEqual(v["daily_available"],10)
         live.publish(v,now)
         self.assertEqual(live.state["positions"][0]["pnl"], 10)
-        live.trade(v, now.replace(hour=15,minute=56))
+        if stop_exit:
+            broker.positions[0]["mark"] = 43.21
+            live.trade(live.view(), now)
+            self.assertEqual(len(broker.orders), 1)
+            broker.positions[0]["mark"] = 43.20
+            live.trade(live.view(), now)
+        else:
+            live.trade(v, now.replace(hour=15,minute=56))
         self.assertEqual(list(broker.orders.values())[-1]["legs"][0]["action"],"Sell to Close")
         cover = list(broker.orders.values())[-1]
         cover["status"] = "Filled"

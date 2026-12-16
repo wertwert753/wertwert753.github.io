@@ -92,11 +92,13 @@ async def daily_production_worker():
 async def lifespan(_app):
     if not os.getenv("STOCKTRADER_PASSWORD"):
         raise RuntimeError("Set STOCKTRADER_PASSWORD before starting the server.")
-    environment = os.getenv("STOCKTRADER_ENVIRONMENT", "Sandbox")
+    environment = os.getenv("STOCKTRADER_ENVIRONMENT", "Production")
     service.configure({"environment": environment})
     service.snapshot["environment"] = environment
     tasks = [asyncio.create_task(worker()) for worker in
-             (service.feed.run, service.feed.backfill_minutes, refresh_worker, sentiment_worker, daily_worker, daily_production_worker, longterm_connection_worker)]
+             (service.finnhub_feed.run, service.finnhub_feed.backfill_minutes,
+              *(feed.run for feed in service.dxlink_feeds.values()), refresh_worker, sentiment_worker,
+              daily_worker, daily_production_worker, longterm_connection_worker)]
     try:
         yield
     finally:
@@ -172,6 +174,7 @@ def get_state(request: Request, view: str | None = None):
     if view is not None and view not in {"Production", "Sandbox"}:
         raise HTTPException(400, "Unknown dashboard view.")
     return {**service.dashboard_view(view or service.settings["environment"]), "period_options": service.settings["periods"],
+            "data_provider": service.settings["data_provider"], "selected_interval": service.settings["interval"],
             "access_mode": "authenticated"}
 
 

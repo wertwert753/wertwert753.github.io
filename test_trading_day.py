@@ -7,7 +7,7 @@ from unittest.mock import Mock, patch
 
 import pandas as pd
 
-from tastytrade_client_orders import TastytradeClient
+from tastytrade_client_orders import ClosingOnly, TastytradeClient
 from trading_service import ET, TradingService, rank_reversals, reversal_priority
 
 
@@ -29,9 +29,17 @@ class TradingDayTests(unittest.TestCase):
         bars["Volume"] = 1
         with (
             patch.object(self.service.feed, "frames", return_value={"TEST": bars}),
-            patch.object(self.service.feed, "prices", return_value={"TEST": prices[-1]}),
+            patch.object(self.service.feed, "prices", side_effect=AssertionError("Unexpected live quote lookup")),
         ):
             return self.service.refresh()
+
+    def test_last_completed_close_remains_available_without_fresh_prices(self):
+        index = pd.date_range("2026-11-20 15:45", periods=12, freq="min", tz=ET)
+        self.refresh(index, [10] * 11 + [12])
+        self.assertEqual(self.service.market_prices["TEST"], 12)
+        with patch.object(self.service.feed, "frames", return_value={}):
+            self.service.refresh()
+        self.assertEqual(self.service.market_prices["TEST"], 12)
 
     def test_no_reversal_has_no_latest_side_or_timestamp(self):
         index = pd.date_range(end=self.now, periods=12, freq="min")
@@ -112,17 +120,29 @@ class TradingDayTests(unittest.TestCase):
         self.service._simulator(self.service.settings, {}, {"TEST": 9.75})
         self.assertFalse(self.service._sim_positions(self.service.settings))
 
+    def test_closing_only_dry_run_rejection(self):
+        client = TastytradeClient("test", "test")
+        client._access_token, client._expires_at = "test", float("inf")
+        order = client.build_equity_order("TEST", "Buy to Open", 5, 10, stop_loss=0.25)
+        response = Mock(ok=False, status_code=422)
+        response.json.return_value = {"error": {"errors": [{"code": "closing_only"}]}}
+        with patch("tastytrade_client_orders.requests.request", return_value=response) as request:
+            with self.assertRaises(ClosingOnly):
+                client.dry_run_order("TEST", order)
+            request.assert_called_once()
+
     def test_protected_entry_preview_and_submit(self):
         client = TastytradeClient("test", "test")
         order = client.build_equity_order("TEST", "Buy to Open", 5, 10, stop_loss=0.25)
         entry, stop = order["trigger-order"], order["orders"][0]
-        self.assertEqual((entry["order-type"], entry["price"]), ("Limit", "10.00"))
+        self.assertEqual(entry["order-type"], "Market")
+        self.assertNotIn("price", entry)
         self.assertEqual((stop["order-type"], stop["stop-trigger"]), ("Stop", "9.75"))
         self.assertEqual(stop["legs"][0]["action"], "Sell to Close")
         self.assertEqual(stop["legs"][0]["quantity"], 5)
         with patch.object(client, "_request") as request, patch.object(client, "get_orders", return_value=[]):
             client.dry_run_order("TEST", order)
-            client.submit_order("TEST", order, confirm_live=True)
+            client.submit_order("TEST", order, confirm_live=True, risk_reference_price=10)
             self.assertEqual([call.args[1] for call in request.call_args_list],
                              ["/accounts/TEST/complex-orders/dry-run", "/accounts/TEST/complex-orders"])
             self.assertTrue(all(call.kwargs["json_body"] == order for call in request.call_args_list))
@@ -130,6 +150,47 @@ class TradingDayTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 client.submit_order("TEST", order, confirm_live=True)
             self.assertEqual(request.call_count, 2)
+
+    def test_fractional_stop_closes_filled_quantity_without_signal(self):
+        broker = Mock()
+        broker.build_equity_order.side_effect = TastytradeClient.build_equity_order
+        broker.dry_run_order.return_value = {"data": {}}
+        with patch.object(self.service.capital, "send") as send:
+            self.service._execute_orders(self.service.settings, broker, "A", {},
+                                         [{"symbol": "TEST", "quantity": 0.375, "average-open-price": 100}],
+                                         [], {}, {"TEST": 99}, [], {})
+            close = send.call_args.args[3]
+            self.assertEqual(close["order-type"], "Market")
+            self.assertEqual(close["legs"][0]["quantity"], 0.375)
+            self.assertEqual(close["legs"][0]["action"], "Sell to Close")
+            self.assertTrue(close["advanced-instructions"]["strict-position-effect-validation"])
+
+    def test_fractional_entry_and_market_only_broker_routing(self):
+        client = TastytradeClient("test", "test", base_url="https://api.tastyworks.com")
+        order = client.build_equity_order("TEST", "Buy to Open", 0.25, 100, allow_fractional=True)
+        self.assertEqual(client._order_route(order)[0], "orders")
+        self.assertEqual((order["order-type"], order["value"]), ("Notional Market", "25.00"))
+        self.assertNotIn("quantity", order["legs"][0])
+        with self.assertRaises(ValueError):
+            client._order_route(dict(order, **{"order-type": "Limit"}))
+
+    def test_intraday_allocation_below_one_share(self):
+        self.service.auto_enabled = True
+        broker = Mock()
+        broker.get_equity.return_value = {"data": {"is-fractional-quantity-eligible": True}}
+        broker.build_equity_order.side_effect = TastytradeClient.build_equity_order
+        broker.dry_run_order.return_value = {"data": {"fee-calculation": {"total-fees": 0}}}
+        row = {"symbol": "TEST", "signal": "BUY", "signal_time": self.now.isoformat(),
+               "close": 100, "priority": 1}
+        frame = pd.DataFrame({"buy_signal": [True], "sell_signal": [False]}, index=[self.now])
+        cfg = dict(self.service.settings, allocation_pct=2.5, max_portfolio_pct=100)
+        warnings = []
+        with patch.object(self.service.capital, "send") as send:
+            self.service._execute_orders(cfg, broker, "A", {"cash-balance": 1000, "net-liquidating-value": 1000},
+                                         [], [], {"TEST": row}, {"TEST": 100}, warnings, {"TEST": frame})
+            self.assertTrue(send.called, warnings)
+            order = send.call_args.args[3]
+            self.assertEqual((order["order-type"], order["value"]), ("Notional Market", "25.00"))
 
     def test_close_edits_only_a_matching_working_stop(self):
         client = TastytradeClient("test", "test")
@@ -161,11 +222,12 @@ class TradingDayTests(unittest.TestCase):
         broker.build_equity_order.side_effect = TastytradeClient.build_equity_order
         broker.submit_order.return_value = {"data": {}}
         broker.dry_run_order.return_value = {"data": {"fee-calculation": {"total-fees": 0}}}
-        self.enterContext(patch.object(self.service.feed, "order_price", return_value=(10, "Finnhub last trade")))
+        quote = self.enterContext(patch.object(self.service.feed, "order_price", return_value=(10, "Finnhub last trade")))
         self.service.auto_enabled = True
         balance = {"cash-balance": 1000, "net-liquidating-value": 1000}
         prices = {"TEST": 10}
         for side in ("BUY", "SELL"):
+            quote.reset_mock()
             fresh = "2026-11-23 09:31:00"
             frame = pd.DataFrame({"buy_signal": [side == "BUY"], "sell_signal": [side == "SELL"]},
                                  index=pd.DatetimeIndex([fresh]))
@@ -184,6 +246,8 @@ class TradingDayTests(unittest.TestCase):
                         self.assertEqual(broker.build_equity_order.call_args.args[1],
                                          "Buy to Open")
                     else:
+                        if side == "SELL":
+                            quote.assert_not_called()
                         self.assertEqual(self.service._sim_positions(self.service.settings), [])
                         broker.dry_run_order.assert_not_called()
                         broker.submit_order.assert_not_called()

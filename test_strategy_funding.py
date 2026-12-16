@@ -116,7 +116,7 @@ class FundingTests(unittest.TestCase):
 
     def test_longterm_entry_uses_whole_shares_without_stop(self):
         entry = self.order()
-        self.assertEqual(entry["order-type"], "Limit")
+        self.assertEqual(entry["order-type"], "Market")
         self.assertIsInstance(entry["legs"][0]["quantity"], int)
         self.assertFalse(self.b.brackets)
         client = TastytradeClient("test", "test", base_url="https://api.tastyworks.com")
@@ -125,6 +125,20 @@ class FundingTests(unittest.TestCase):
             client._order_route(dict(entry, source="StockTrader/Daily"))
         with self.assertRaises(ValueError):
             client._order_route(dict(entry, source="StockTrader/2.0"))
+
+    def test_longterm_fractional_fill_uses_actual_quantity_and_cost(self):
+        self.market.prices["NVDA"] = Series([(self.day, (600., 600.))])
+        self.b.get_equity = lambda symbol: {"data": {"is-fractional-quantity-eligible": True}}
+        order = self.order()
+        self.assertEqual((order["order-type"], order["value"]), ("Notional Market", "80.00"))
+        order["status"] = "Filled"
+        order["legs"][0]["fills"] = [{"quantity": 0.125, "fill-price": 640}]
+        self.b.positions = [{"symbol": "NVDA", "quantity": 0.125, "mark": 640}]
+        self.b.cash -= 80
+        view = self.view()
+        self.assertEqual(view["owned"], {"NVDA": 0.125})
+        self.assertEqual(view["ledger_cash"], 1920)
+        self.assertFalse(view["blocked"])
 
     def test_midweek_order_uses_latest_daily_signal_and_limit_price(self):
         self.market.days = ["2024-05-03", "2024-05-06", "2024-05-07"]
@@ -193,6 +207,7 @@ class FundingTests(unittest.TestCase):
     def test_intraday_refresh_excludes_longterm_shares_orders_and_cash(self):
         o=self.order()
         o["status"]="Filled"
+        o["legs"][0]["fills"] = [{"quantity": 4, "fill-price": 20}]
         self.b.positions=[{"symbol":"NVDA","quantity":4,"mark":20}]
         self.b.cash=9920
         self.b.get_orders=lambda account: list(self.b.orders.values())
@@ -219,6 +234,7 @@ class FundingTests(unittest.TestCase):
     def test_rotation_uses_confirmed_stock_proceeds_and_longterm_budget(self):
         stock = self.order()
         stock["status"] = "Filled"
+        stock["legs"][0]["fills"] = [{"quantity":4, "fill-price":20}]
         self.b.positions = [{"symbol":"NVDA","quantity":4,"mark":20}]
         self.b.cash = 9920
         days = self.sample.days[:252]
@@ -247,6 +263,7 @@ class FundingTests(unittest.TestCase):
         self.assertEqual(self.view()["intraday_available"],8000)
         self.b.orders[result["external_id"]]["status"]="Filled"
         self.b.positions=[{"symbol":"SGOV","quantity":18,"mark":100}]
+        self.b.orders[result["external_id"]]["legs"][0]["fills"] = [{"quantity":18, "fill-price":100}]
         self.b.cash=8200
         self.market.prices[benchmark]=Series([(d,(100,100)) for d in days]+[(self.day,(101,101))])
         exit_order=preview(self.svc,self.market,self.cfg)
@@ -255,6 +272,7 @@ class FundingTests(unittest.TestCase):
     def test_cap_reduction_and_confirmed_sale_return_only_longterm_cash(self):
         order=self.order()
         order["status"]="Filled"
+        order["legs"][0]["fills"] = [{"quantity":4, "fill-price":20}]
         self.b.positions=[{"symbol":"NVDA","quantity":4,"mark":20}]
         self.b.cash=9920
         self.book.configure("A",0,self.view())
